@@ -138,14 +138,14 @@ CUDA_VISIBLE_DEVICES="" $PY run_ga.py --pop_size 100 --generations 500 --num_age
 - `--guide_eps`: 施設の選び方に混ぜる一様な選択の割合（`0.2`）
 - `--guide_candidates`: `B2`/`B2r` で施設ごとに試す移動先の候補数（`4`）
 
-### 一方通行の通路（`src/direction.py`）
+### 一方通行の通路（`src/direction.py`）（使用していない）
 既定ではどれも使いません。
 - `--direction_rule`: すべてのレイアウトに同じ向きの規則を使います。例：`'rule:frac=0.5,min_len=3,phase_h=0,phase_v=0,axes=hv'`
 - `--direction_genes`: 規則のパラメータ（frac, min_len, 位相, axes）を遺伝子に加え、GA で探索します
 - `--pm_dir`: 規則パラメータの各遺伝子の突然変異率（`0.1`）
 - `--dir_search`: 代理モデル上で通路の向きを局所探索します。例：`'top_k=10,rounds=3,proposals=16'`。`,init=model,proposal_model=PATH` を足すと、`--direction_rule` の代わりに提案モデルから始めます
 
-### 代理モデルのオンライン更新（`src/online_update.py`）
+### 代理モデルのオンライン更新（`src/online_update.py`）（使用していない）
 `--online_update_every` が `0` より大きいときだけ動きます。
 - `--online_update_every`: N 世代ごとに、個体を RHCR で評価して Stage 2 を学習し直します（`0` = 使わない）
 - `--online_update_top`: 1回にラベルを付ける、予測の良い個体数（`8`）
