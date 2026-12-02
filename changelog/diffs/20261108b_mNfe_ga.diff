@@ -1,0 +1,27 @@
+--- changelog/orig_20261108/analyze_step4.py	2026-11-08 02:34:14.610527688 +0900
++++ bench/analyze_step4.py	2026-11-08 13:19:21.092453673 +0900
+@@ -59,6 +59,24 @@
+     "mNf_10": "result_multiN/mNf_a10_s*",
+     "mNf_30": "result_multiN/mNf_a30_s*",
+     "mNf_50": "result_multiN/mNf_a50_s*",
++    # Same, Stage 2 = mNf_eta (eta = throughput / (N / d) at 10/30/50 agents, FiLM;
++    # Stage 1 = filtered, N-blind; bench/run_multiN_ga.sh mNf_eta mNfe, 2026-11-08)
++    "mNfe_10": "result_multiN/mNfe_a10_s*",
++    "mNfe_30": "result_multiN/mNfe_a30_s*",
++    "mNfe_50": "result_multiN/mNfe_a50_s*",
++    # Stage 1 = s1N (takes N, FiLM; trained on the 10/30/50-agent heatmaps, 2026-11-08)
++    #   mNfes: Stage 2 = mNf_eta_s1N (eta target)      <- proposal
++    #   mNfs : Stage 2 = mNf_s1N (throughput target)
++    #   mNfes0: Stage 1 = s1N_nofilm (same labels, N ignored), Stage 2 = mNf_eta_s1N0
++    "mNfes_10": "result_multiN/mNfes_a10_s*",
++    "mNfes_30": "result_multiN/mNfes_a30_s*",
++    "mNfes_50": "result_multiN/mNfes_a50_s*",
++    "mNfs_10": "result_multiN/mNfs_a10_s*",
++    "mNfs_30": "result_multiN/mNfs_a30_s*",
++    "mNfs_50": "result_multiN/mNfs_a50_s*",
++    "mNfes0_10": "result_multiN/mNfes0_a10_s*",
++    "mNfes0_30": "result_multiN/mNfes0_a30_s*",
++    "mNfes0_50": "result_multiN/mNfes0_a50_s*",
+     # Multi-N objective (option 2, bench/run_multiN_mix_ga.sh): mN2_film scored at
+     # 10/30/50 agents, mean or worst case of pred_N / ref_N
+     "mix_mean": "result_multiN/mix_mean_s*",

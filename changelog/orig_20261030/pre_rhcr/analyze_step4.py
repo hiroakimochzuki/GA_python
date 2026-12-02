@@ -1,0 +1,185 @@
+"""Step 4: compare mutation variants (B0 random, B1, B2, B2r) of the surrogate GA.
+
+  layouts  collect the best layout of every run at checkpoint generations into
+           <out_dir>/layouts.csv (+ meta.json), ready for
+           `build_benchmark.py evaluate --out_dir <out_dir>`
+  report   predicted (surrogate) and true (RHCR) throughput per variant and
+           checkpoint, wall-clock time, and convergence plots
+
+Example:
+  python bench/analyze_step4.py layouts --out_dir bench/data/step4
+  python bench/build_benchmark.py evaluate --out_dir bench/data/step4 --agents 10 30 50
+  python bench/analyze_step4.py report --out_dir bench/data/step4
+"""
+
+import argparse
+import csv
+import glob
+import json
+import os
+import re
+
+import numpy as np
+import pandas as pd
+
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+# variant -> glob of its run directories (B0 are the Step 2 surrogate runs)
+RUNS = {
+    "B0": "result_step2/sur30_s*",
+    "B1": "result_step4/B1_s*",
+    "B2": "result_step4/B2_s*",
+    "B2r": "result_step4/B2r_s*",
+    # Strength matched to B0 (pm_pose 0.16, bench/run_step4b.sh)
+    "B2m": "result_step4/B2m_s*",
+    "B2rm": "result_step4/B2rm_s*",
+    # Step 5: random mutation (= B0) with Stage 2 retrained on GA-region data (bench/run_step5_ga.sh)
+    "S5h": "result_step5/ga_s5_huber_s*",
+    "S5ft": "result_step5/ga_s5_huber_ft_s*",
+    # Stage 2 with the number of agents as an input (mN_cond), objective at 10/30/50 agents
+    "mN10": "result_multiN/mN_a10_s*",
+    "mN30": "result_multiN/mN_a30_s*",
+    "mN50": "result_multiN/mN_a50_s*",
+    # Same, Stage 2 = mN2_cond (trained on the ~10k CNN training layouts + GA region at 10/30/50 agents)
+    "mN2_10": "result_multiN/mN2_a10_s*",
+    "mN2_30": "result_multiN/mN2_a30_s*",
+    "mN2_50": "result_multiN/mN2_a50_s*",
+    # Same, Stage 2 = mN2_film (N also modulates the CNN features)
+    "mNf_10": "result_multiN/mNf_a10_s*",
+    "mNf_30": "result_multiN/mNf_a30_s*",
+    "mNf_50": "result_multiN/mNf_a50_s*",
+    # Multi-N objective (option 2, bench/run_multiN_mix_ga.sh): mN2_film scored at
+    # 10/30/50 agents, mean or worst case of pred_N / ref_N
+    "mix_mean": "result_multiN/mix_mean_s*",
+    "mix_min": "result_multiN/mix_min_s*",
+}
+CHECKPOINTS = [10, 25, 50, 100, 200, 300, 400, 499]
+
+
+def read_runs(variants=None):
+    """{(variant, seed): evolution log DataFrame}, optionally only some variants"""
+    runs = {}
+    for variant, pattern in RUNS.items():
+        if variants and variant not in variants:
+            continue
+        for d in sorted(glob.glob(os.path.join(PROJECT_ROOT, pattern))):
+            log = os.path.join(d, "evolution_log.csv")
+            if not os.path.exists(log):
+                continue
+            seed = int(re.search(r"_s(\d+)$", d).group(1))
+            df = pd.read_csv(log)
+            df["pred_throughput"] = -df.best_fitness
+            runs[(variant, seed)] = df
+    return runs
+
+
+def cmd_layouts(args):
+    os.makedirs(args.out_dir, exist_ok=True)
+    with open(os.path.join(PROJECT_ROOT, "bench/data/v1/meta.json")) as f:
+        meta = json.load(f)
+    meta["command"] = "bench/analyze_step4.py layouts"
+    with open(os.path.join(args.out_dir, "meta.json"), "w") as f:
+        json.dump(meta, f, indent=2, ensure_ascii=False)
+    rows = []
+    for (variant, seed), df in read_runs(args.variants).items():
+        for gen in args.checkpoints:
+            row = df[df.generation == gen]
+            if row.empty:
+                continue
+            rows.append({"layout_id": f"{variant}_s{seed}_g{gen}", "source": variant,
+                         "group_id": f"S4:{variant}", "parent_id": "", "origin": f"{variant}_s{seed}/gen{gen}",
+                         "genes": row.best_genes.iloc[0].strip()})
+    with open(os.path.join(args.out_dir, "layouts.csv"), "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    print(f"{len(rows)} layouts -> {args.out_dir}/layouts.csv")
+
+
+def cmd_report(args):
+    runs = read_runs(args.variants)
+    res = pd.read_csv(os.path.join(args.out_dir, "results.csv"), dtype={"layout_id": str})
+    res = res[res.target_step == 1000].copy()
+    res.loc[res.status != "ok", "throughput"] = 0.0  # a failed run delivers nothing
+    truth = res.groupby(["layout_id", "num_agents"]).throughput.mean().unstack()
+
+    rows = []
+    for (variant, seed), df in runs.items():
+        for gen in args.checkpoints:
+            r = df[df.generation == gen]
+            if r.empty:
+                continue
+            lid = f"{variant}_s{seed}_g{gen}"
+            row = {"variant": variant, "seed": seed, "generation": gen,
+                   "pred30": r.pred_throughput.iloc[0], "time_s": r.time_seconds.iloc[0]}
+            for n in truth.columns:
+                row[f"true{n}"] = truth.at[lid, n] if lid in truth.index else np.nan
+            rows.append(row)
+    table = pd.DataFrame(rows)
+    table.to_csv(os.path.join(args.out_dir, "step4_runs.csv"), index=False)
+
+    agg = table.groupby(["variant", "generation"]).agg(["mean", "std"])
+    agg = agg.drop(columns="seed", level=0)
+    agg.columns = [f"{a}_{b}" for a, b in agg.columns]
+    agg.to_csv(os.path.join(args.out_dir, "step4_summary.csv"))
+    with pd.option_context("display.width", 220, "display.float_format", "{:.3f}".format):
+        print(agg.to_string())
+
+    configs = {}
+    for variant, pattern in RUNS.items():
+        for d in sorted(glob.glob(os.path.join(PROJECT_ROOT, pattern))):
+            path = os.path.join(d, "run_config.json")
+            if os.path.exists(path):
+                with open(path) as f:
+                    c = json.load(f)
+                configs.setdefault(variant, []).append((c.get("elapsed_seconds"), c.get("guide_seconds", 0.0)))
+    print("\nWall-clock per run (s): mean elapsed / mean guided-offspring time")
+    for variant, v in configs.items():
+        v = np.array(v, dtype=float)
+        print(f"  {variant}: {v[:, 0].mean():.0f} / {v[:, 1].mean():.0f}  (n={len(v)})")
+
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    fig, axes = plt.subplots(1, 2, figsize=(11, 4))
+    for variant in RUNS:
+        logs = [df for (v, _), df in runs.items() if v == variant]
+        if not logs:
+            continue
+        curves = np.stack([df.pred_throughput.values[:500] for df in logs if len(df) >= 500])
+        gens = np.arange(curves.shape[1])
+        m, s = curves.mean(0), curves.std(0)
+        axes[0].plot(gens, m, label=f"{variant} (n={len(curves)})")
+        axes[0].fill_between(gens, m - s, m + s, alpha=0.15)
+        t = table[table.variant == variant].groupby("generation").true30
+        axes[1].errorbar(t.mean().index, t.mean().values, yerr=t.std().values, marker="o", ms=3,
+                         capsize=2, label=variant)
+    axes[0].set_xlabel("generation")
+    axes[0].set_ylabel("best predicted throughput (surrogate, 30 agents)")
+    axes[1].set_xscale("log")
+    axes[1].set_xlabel("generation")
+    axes[1].set_ylabel("true throughput of that best (RHCR, 30 agents)")
+    for ax in axes:
+        ax.legend(fontsize=8)
+        ax.grid(alpha=0.3)
+    fig.tight_layout()
+    out = os.path.join(args.out_dir, "step4_convergence.png")
+    fig.savefig(out, dpi=130)
+    print(f"\nSaved: {args.out_dir}/step4_runs.csv, step4_summary.csv, step4_convergence.png")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name, func in (("layouts", cmd_layouts), ("report", cmd_report)):
+        p = sub.add_parser(name)
+        p.add_argument("--out_dir", default=os.path.join(PROJECT_ROOT, "bench/data/step4"))
+        p.add_argument("--checkpoints", type=int, nargs="+", default=CHECKPOINTS)
+        p.add_argument("--variants", nargs="+", default=None, help="Only these variants (default: all)")
+        p.set_defaults(func=func)
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

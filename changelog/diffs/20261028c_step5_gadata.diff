@@ -1,0 +1,424 @@
+--- a/src/ga.py
++++ b/src/ga.py
+@@ -30,7 +30,8 @@
+                  use_surrogate=False, heatmap_model_path="model/heatmap_predictor.keras",
+                  throughput_model_path="model/throughput_predictor.keras", surrogate_batch_size=256,
+                  stop_on_majority_wait=False, surrogate_step=None, rhcr_seed=0,
+-                 mutation_mode="random", guide_eps=0.2, guide_candidates=4):
++                 mutation_mode="random", guide_eps=0.2, guide_candidates=4,
++                 dump_population_every=0, dump_top=20):
+         
+         self.seed = seed
+         if seed is not None and seed >= 0:
+@@ -73,6 +74,10 @@
+         self.guide_candidates = guide_candidates
+         self.guide_seconds = 0.0
+         self._guide_accept = 0.25  # running share of guided children that are valid
++        # Save the best individuals of the population every N generations to
++        # population_log.csv (Step 5: training data from the GA's region); 0 = off
++        self.dump_population_every = dump_population_every
++        self.dump_top = dump_top
+         if mutation_mode != "random" and not use_surrogate:
+             raise ValueError("Guided mutation needs the surrogate's heatmaps (--use_surrogate).")
+         # The surrogate predicts completed tasks over the fixed horizon it was
+@@ -477,6 +482,23 @@
+             print(f"Warning: pbs re-evaluation failed for gen {gen}: {e}")
+             return None
+ 
++    def _dump_population(self, gen, population, fitnesses):
++        """Append the dump_top best distinct individuals of this generation to population_log.csv."""
++        path = os.path.join(self.output_dir, "population_log.csv")
++        new_file = not os.path.exists(path) or gen == 0
++        seen = set()
++        with open(path, "w" if new_file else "a") as f:
++            if new_file:
++                f.write("generation,rank,fitness,genes\n")
++            for k in sorted(range(len(population)), key=lambda k: fitnesses[k]):
++                key = tuple(population[k])
++                if key in seen:
++                    continue
++                seen.add(key)
++                f.write(f"{gen},{len(seen) - 1},{fitnesses[k]},{' '.join(map(str, population[k]))}\n")
++                if len(seen) >= self.dump_top:
++                    break
++
+     def run(self):
+         population = self.generate_initial_population()
+         
+@@ -569,6 +591,9 @@
+                 else:
+                     f.write(f"{gen},{best_fitness},{avg_fitness},{cache_hits},{elapsed:.2f},{best_genes_str}\n")
+                 
++            if self.dump_population_every > 0 and (gen % self.dump_population_every == 0 or gen == self.generations - 1):
++                self._dump_population(gen, population, fitnesses)
++
+             self.save_cache()
+             
+             if self.enable_timeout and elapsed >= self.timeout_seconds:
+--- a/run_ga.py
++++ b/run_ga.py
+@@ -87,6 +87,9 @@
+                         help="Share of the uniform choice mixed into the guided facility choice")
+     parser.add_argument("--guide_candidates", type=int, default=4,
+                         help="Candidate moves per facility for B2/B2r")
++    parser.add_argument("--dump_population_every", type=int, default=0,
++                        help="Every N generations, save the --dump_top best distinct individuals to population_log.csv (0 = off)")
++    parser.add_argument("--dump_top", type=int, default=20)
+     parser.add_argument("--rhcr_seed", type=int, default=0,
+                         help="Random seed passed to RHCR (--seed); changes start locations and task assignment, so it is part of the cache key. 0 and 1 give the same run (glibc srand)")
+ 
+@@ -189,6 +192,8 @@
+         mutation_mode=args.mutation,
+         guide_eps=args.guide_eps,
+         guide_candidates=args.guide_candidates,
++        dump_population_every=args.dump_population_every,
++        dump_top=args.dump_top,
+     )
+ 
+     best_genes, best_fitness = ga.run()
+--- a/train/train_stage2_rank.py
++++ b/train/train_stage2_rank.py
+@@ -19,6 +19,11 @@
+   listnet  cross entropy between softmax(z_true / tau) and softmax(z_pred / tau)
+   hybrid   huber + rank_weight * toprank
+ 
++Extra data (Step 5): --extra DIR adds the RHCR-labelled layouts of a benchmark-format
++directory (layouts.csv + results.csv, e.g. bench/data/ga_train) to the training set.
++Layouts whose group_id matches --extra_holdout are kept out of training and
++reported separately (the GA region, with the same label conditions).
++
+ Example:
+   P=/home/suzlab/miniconda3/bin/python
+   $P train/train_stage2_rank.py prepare
+@@ -26,9 +31,11 @@
+ """
+ 
+ import argparse
++import csv
+ import json
+ import os
+ import pickle
++import re
+ import sys
+ import time
+ from datetime import datetime
+@@ -92,6 +99,54 @@
+     print(f"Saved Stage 2 inputs for {n} layouts to {out}")
+ 
+ 
++def load_extra(args):
++    """Inputs (layouts + Stage 1 heatmaps + conflict), labels and group ids of
++    the --extra directories. The label is the mean throughput over the RHCR
++    seeds at --extra_agents agents and --extra_step steps."""
++    import tensorflow as tf
++    from bench.build_benchmark import build_layout_info, str_to_genes
++    import src.facility as facility
++    from src.surrogate import SurrogateEvaluator, layout_info_to_model_input
++
++    facilities = facility.load_facilities_from_file(os.path.join(PROJECT_ROOT, "dataset/facilities_2_3.yaml"))
++    flow = facility.load_flow_pair_from_file(os.path.join(PROJECT_ROOT, "dataset/flows_2_3.yaml"))
++    layouts, labels, groups = [], [], []
++    for d in args.extra:
++        sums = {}
++        with open(os.path.join(d, "results.csv")) as f:
++            for r in csv.DictReader(f):
++                if (r["status"] == "ok" and int(r["num_agents"]) == args.extra_agents
++                        and int(r["target_step"]) == args.extra_step):
++                    s = sums.setdefault(r["layout_id"], [0.0, 0])
++                    s[0] += float(r["throughput"])
++                    s[1] += 1
++        with open(os.path.join(d, "layouts.csv")) as f:
++            for r in csv.DictReader(f):
++                if r["layout_id"] not in sums:
++                    continue
++                info = build_layout_info(facilities, flow, str_to_genes(r["genes"]))
++                layouts.append(layout_info_to_model_input(info))
++                labels.append(sums[r["layout_id"]][0] / sums[r["layout_id"]][1])
++                groups.append(r["group_id"])
++    layouts = np.stack(layouts).astype(np.float32)
++
++    # Only Stage 1 is used; the throughput model is just needed by the loader
++    evaluator = SurrogateEvaluator(args.heatmap_model, os.path.join(PROJECT_ROOT, "model/filtered_throughput_predictor.keras"),
++                                   target_step=1)
++    evaluator._load_models()
++    heatmap_model = evaluator._heatmap_model
++    paths, stays = [], []
++    for start in range(0, len(layouts), 256):
++        with tf.device("/CPU:0"):
++            p, s = heatmap_model([layouts[start:start + 256]], training=False)
++        paths.append(p.numpy())
++        stays.append(s.numpy())
++    path, stay = np.concatenate(paths), np.concatenate(stays)
++    conflict = (2.0 * path * stay) / (path + stay + 1e-8)
++    x = np.concatenate([layouts, path, stay, conflict], axis=-1).astype(np.float32)
++    return x, np.asarray(labels, dtype=np.float32), np.asarray(groups)
++
++
+ def build_throughput_predictor(keras, layers, H, W, in_ch, base_ch=32, y_mean=0.0, y_std=1.0):
+     """Copy of the notebook's Stage 2 architecture."""
+     from src.surrogate_models import ReflectionPadding2D
+@@ -212,6 +267,15 @@
+     # Same split as the notebook (split seed fixed to 42 regardless of --seed)
+     idx_tr, idx_te = notebook_split(len(y_all))
+     x_tr, y_tr, x_te, y_te = x_all[idx_tr], y_all[idx_tr], x_all[idx_te], y_all[idx_te]
++    x_ho = y_ho = None
++    if args.extra:
++        x_ex, y_ex, g_ex = load_extra(args)
++        hold = np.array([bool(args.extra_holdout) and re.search(args.extra_holdout, g) is not None for g in g_ex])
++        x_ho, y_ho = x_ex[hold], y_ex[hold]
++        x_tr = np.concatenate([x_tr] + [x_ex[~hold]] * args.extra_repeat)
++        y_tr = np.concatenate([y_tr] + [y_ex[~hold]] * args.extra_repeat)
++        print(f"extra: {len(y_ex)} layouts ({(~hold).sum()} x{args.extra_repeat} to train, {hold.sum()} held out), "
++              f"label mean={y_ex.mean():.4f} max={y_ex.max():.4f}")
+     y_mean, y_std = float(y_tr.mean()), float(y_tr.std()) + 1e-8
+     print(f"{args.subset}: train {len(y_tr)}, val {len(y_te)}, label mean={y_mean:.4f} std={y_std:.4f}")
+ 
+@@ -255,12 +319,17 @@
+         def on_epoch_end(self, epoch, logs=None):
+             m = val_metrics(y_te, predict_tta(model, x_te, tta=False))
+             m.update(epoch=epoch + 1, loss=float(logs["loss"]))
++            if y_ho is not None and len(y_ho):
++                for k, v in val_metrics(y_ho, predict_tta(model, x_ho, tta=False)).items():
++                    m[f"extra_{k}"] = v
+             history.append(m)
+             if m[args.select] > best["score"]:
+                 best.update(score=m[args.select], epoch=epoch + 1)
+                 model.save_weights(best_path)
++            extra = (f" | GA holdout kendall={m['extra_kendall_tau']:.4f} top25_pair={m['extra_pair_acc_top25']:.4f}"
++                     f" mae={m['extra_mae']:.4f}" if "extra_kendall_tau" in m else "")
+             print(f"  val kendall={m['kendall_tau']:.4f} top25_pair={m['pair_acc_top25']:.4f} "
+-                  f"top1%={m['top1pct_prec']:.3f} mae={m['mae']:.4f}  (best {args.select}="
++                  f"top1%={m['top1pct_prec']:.3f} mae={m['mae']:.4f}{extra}  (best {args.select}="
+                   f"{best['score']:.4f} @ {best['epoch']})")
+ 
+     start = time.time()
+@@ -281,6 +350,7 @@
+         final = keras.Model(model.input, layers.Rescaling(float(scale), float(offset), name="calibration")(model.output))
+ 
+     val = val_metrics(y_te, predict_tta(final, x_te, tta=True))
++    val_extra = val_metrics(y_ho, predict_tta(final, x_ho, tta=True)) if y_ho is not None and len(y_ho) else None
+     os.makedirs(os.path.join(PROJECT_ROOT, "model"), exist_ok=True)
+     model_path = os.path.join(PROJECT_ROOT, "model", f"{args.name}_throughput_predictor.keras")
+     final.save(model_path)
+@@ -288,13 +358,15 @@
+         "label": "throughput",
+         "tta": True,
+         "source": f"train/train_stage2_rank.py: Stage 2 retrained with loss={args.loss} on the {args.subset} "
+-                  f"training layouts (5000-step labels). Use with {os.path.relpath(args.heatmap_model, PROJECT_ROOT)}.",
++                  f"training layouts (5000-step labels)"
++                  + (f" + extra {args.extra}" if args.extra else "") + f". Use with {os.path.relpath(args.heatmap_model, PROJECT_ROOT)}.",
+         "created_at": datetime.now().isoformat(timespec="seconds"),
+         "command": " ".join([sys.executable] + sys.argv),
+         "args": vars(args) | {"func": None},
+         "best_epoch": best["epoch"],
+         "calibration": {"scale": float(scale), "offset": float(offset)},
+         "val_metrics_tta": val,
++        "extra_holdout_metrics_tta": val_extra,
+         "train_seconds": round(train_seconds, 1),
+     }
+     with open(os.path.splitext(model_path)[0] + ".json", "w") as f:
+@@ -303,6 +375,8 @@
+         json.dump(history, f, indent=2)
+     print(f"\nSaved {model_path} (best epoch {best['epoch']}, {train_seconds:.0f}s)")
+     print("val (TTA): " + ", ".join(f"{k}={v:.4f}" for k, v in val.items() if isinstance(v, float)))
++    if val_extra:
++        print("GA holdout (TTA): " + ", ".join(f"{k}={v:.4f}" for k, v in val_extra.items() if isinstance(v, float)))
+ 
+ 
+ def main():
+@@ -338,6 +412,12 @@
+                    choices=["kendall_tau", "spearman", "pair_acc_top25", "top1pct_prec"],
+                    help="Validation metric used to keep the best epoch")
+     p.add_argument("--init_from", default=None, help="Start from these Stage 2 weights (.weights.h5)")
++    p.add_argument("--extra", nargs="*", default=[],
++                   help="Benchmark-format dirs with RHCR labels to add to the training set (Step 5)")
++    p.add_argument("--extra_agents", type=int, default=30)
++    p.add_argument("--extra_step", type=int, default=5000, help="Label horizon of the extra data (training labels use 5000)")
++    p.add_argument("--extra_holdout", default="", help="Regex on group_id: those extra layouts are held out")
++    p.add_argument("--extra_repeat", type=int, default=1, help="Oversample the extra training layouts")
+     p.add_argument("--seed", type=int, default=0)
+     p.add_argument("--device", choices=["gpu", "cpu"], default="gpu")
+     p.set_defaults(func=cmd_train)
+--- a/bench/eval_surrogate.py
++++ b/bench/eval_surrogate.py
+@@ -85,7 +85,9 @@
+ 
+ def score_subsets(table, pred_col, truth_col, topk, margin):
+     rows = []
+-    for subset in ["all", "R", "G", "N"]:
++    # R / G / N first (build_benchmark.py), then any other source label
++    others = sorted(set(table.source) - {"R", "G", "N"})
++    for subset in ["all", "R", "G", "N"] + others:
+         t = table if subset == "all" else table[table.source == subset]
+         if len(t) < 2:
+             continue
+--- a/bench/analyze_step4.py
++++ b/bench/analyze_step4.py
+@@ -33,6 +33,9 @@
+     # Strength matched to B0 (pm_pose 0.16, bench/run_step4b.sh)
+     "B2m": "result_step4/B2m_s*",
+     "B2rm": "result_step4/B2rm_s*",
++    # Step 5: random mutation (= B0) with Stage 2 retrained on GA-region data (bench/run_step5_ga.sh)
++    "S5h": "result_step5/ga_s5_huber_s*",
++    "S5ft": "result_step5/ga_s5_huber_ft_s*",
+ }
+ CHECKPOINTS = [10, 25, 50, 100, 200, 300, 400, 499]
+ 
+--- /dev/null
++++ b/bench/build_ga_trainset.py
+@@ -0,0 +1,96 @@
++"""Step 5: pick layouts from the GA's region as extra Stage 2 training data.
++
++Reads the population dumps of surrogate GA runs (run_ga.py --dump_population_every,
++population_log.csv), drops duplicates and every layout already in a benchmark
++(so the benchmarks stay test data), samples --n of them and writes layouts.csv
++in the benchmark format. Label them with build_benchmark.py evaluate under the
++training-label conditions (30 agents, 5000 steps), e.g.
++
++  python bench/build_ga_trainset.py --out_dir bench/data/ga_train
++  python bench/build_benchmark.py evaluate --out_dir bench/data/ga_train --agents 30 --seeds 1 \\
++      --target_step 5000 --checkpoints 1000 --workers 24
++
++group_id is the GA run, so a whole run can be held out for validation.
++"""
++
++import argparse
++import csv
++import glob
++import json
++import os
++import random
++import sys
++from datetime import datetime
++
++PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++sys.path.insert(0, PROJECT_ROOT)
++
++from bench.build_benchmark import LAYOUT_FIELDS, build_layout_info, str_to_genes
++import src.facility as facility
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    parser.add_argument("--out_dir", required=True)
++    parser.add_argument("--dumps", default="result_step5/gadata_s*/population_log.csv")
++    parser.add_argument("--exclude", nargs="*", default=["bench/data/v1", "bench/data/step4", "bench/data/a2"],
++                        help="Benchmark dirs whose layouts must not be used for training")
++    parser.add_argument("--n", type=int, default=2000)
++    parser.add_argument("--facilities", default=os.path.join(PROJECT_ROOT, "dataset/facilities_2_3.yaml"))
++    parser.add_argument("--flows", default=os.path.join(PROJECT_ROOT, "dataset/flows_2_3.yaml"))
++    parser.add_argument("--seed", type=int, default=0)
++    parser.add_argument("--overwrite", action="store_true")
++    args = parser.parse_args()
++
++    layouts_path = os.path.join(args.out_dir, "layouts.csv")
++    if os.path.exists(layouts_path) and not args.overwrite:
++        sys.exit(f"{layouts_path} already exists (use --overwrite to rebuild it)")
++
++    excluded = set()
++    for d in args.exclude:
++        with open(os.path.join(PROJECT_ROOT, d, "layouts.csv")) as f:
++            excluded |= {tuple(str_to_genes(r["genes"])) for r in csv.DictReader(f)}
++
++    facilities = facility.load_facilities_from_file(args.facilities)
++    flow = facility.load_flow_pair_from_file(args.flows)
++    candidates = {}  # genes -> (run, generation, rank, predicted fitness); first sighting kept
++    n_rows = n_excluded = 0
++    for path in sorted(glob.glob(os.path.join(PROJECT_ROOT, args.dumps))):
++        run = os.path.basename(os.path.dirname(path))
++        with open(path) as f:
++            for r in csv.DictReader(f):
++                n_rows += 1
++                key = tuple(str_to_genes(r["genes"]))
++                if key in candidates:
++                    continue
++                if key in excluded:
++                    n_excluded += 1
++                    continue
++                candidates[key] = (run, int(r["generation"]), int(r["rank"]), float(r["fitness"]))
++    keys = [k for k in candidates if build_layout_info(facilities, flow, list(k)) is not None]
++    print(f"{n_rows} dumped rows, {len(candidates)} distinct new layouts ({n_excluded} skipped as benchmark), "
++          f"{len(keys)} valid")
++
++    random.seed(args.seed)
++    keys = random.sample(keys, min(args.n, len(keys)))
++    keys.sort(key=lambda k: candidates[k][:3])
++    rows = []
++    for k in keys:
++        run, gen, rank, fit = candidates[k]
++        rows.append({"layout_id": f"T{len(rows):05d}", "source": "T", "group_id": run, "parent_id": "",
++                     "origin": f"{run}/gen{gen}/rank{rank}/pred{-fit:.4f}", "genes": " ".join(map(str, k))})
++
++    os.makedirs(args.out_dir, exist_ok=True)
++    with open(layouts_path, "w", newline="") as f:
++        w = csv.DictWriter(f, fieldnames=LAYOUT_FIELDS)
++        w.writeheader()
++        w.writerows(rows)
++    with open(os.path.join(args.out_dir, "meta.json"), "w") as f:
++        json.dump({"created_at": datetime.now().isoformat(timespec="seconds"),
++                   "command": " ".join([sys.executable] + sys.argv),
++                   "args": vars(args)}, f, indent=2, ensure_ascii=False)
++    print(f"Wrote {len(rows)} layouts to {layouts_path}")
++
++
++if __name__ == "__main__":
++    main()
+--- /dev/null
++++ b/bench/run_step5_gadata.sh
+@@ -0,0 +1,16 @@
++#!/bin/bash
++# Step 5 / idea C: collect layouts from the GA's region as extra training data.
++# Same GA as B0 (result_step2/sur30_s*: surrogate filtered, 30 agents, pop 100,
++# 500 generations, random mutation) but with new GA seeds 11-20, so the layouts
++# are independent of the benchmark (its G layouts come from runs with seeds 0-5).
++# Every 5 generations the 20 best distinct individuals go to population_log.csv.
++cd "$(dirname "$0")/.."
++P=/home/suzlab/miniconda3/bin/python
++OUT=result_step5
++COMMON="--pop_size 100 --generations 500 --disable_cache --use_surrogate --num_agents 30 --solver PBS --metric throughput --dump_population_every 5 --dump_top 20"
++mkdir -p $OUT
++for s in 11 12 13 14 15 16 17 18 19 20; do
++  CUDA_VISIBLE_DEVICES="" $P run_ga.py $COMMON --seed $s --output_dir $OUT/gadata_s$s > $OUT/gadata_s$s.log 2>&1 &
++done
++wait
++echo "=== step5 GA data runs done $(date +%T) ==="
+--- /dev/null
++++ b/train/run_step5.sh
+@@ -0,0 +1,17 @@
++#!/bin/bash
++# Step 5 / idea C: retrain Stage 2 with RHCR-labelled layouts from the GA's
++# region (bench/data/ga_train: GA seeds 11-20, 30 agents, 5000 steps, RHCR seed 1).
++# GA runs 19 and 20 are held out to measure accuracy inside the GA region.
++# Same settings as Step 3 otherwise; compare with s3_huber / s3_listnet.
++cd "$(dirname "$0")/.."
++P=/home/suzlab/miniconda3/bin/python
++T="$P train/train_stage2_rank.py train --device cpu --seed 0 --extra bench/data/ga_train --extra_holdout gadata_s(19|20)$"
++run() { name=$1; shift; $T --name "$name" "$@" > "train/runs/$name.log" 2>&1 && echo "done $name $(date +%T)" || echo "FAILED $name $(date +%T)"; }
++mkdir -p train/runs
++run s5_huber     --loss huber   --epochs 60 &
++run s5_listnet   --loss listnet --epochs 60 --local_frac 0.5 &
++run s5_huber_x3  --loss huber   --epochs 60 --extra_repeat 3 &
++# Fine-tune the Step 3 huber model instead of training from scratch
++run s5_huber_ft  --loss huber   --epochs 15 --warmup_epochs 1 --lr 3e-4 --init_from train/runs/s3_huber/best.weights.h5 &
++wait
++echo "=== step5 training done $(date +%T) ==="
+--- /dev/null
++++ b/bench/run_step5_ga.sh
+@@ -0,0 +1,17 @@
++#!/bin/bash
++# Step 5: does a Stage 2 model trained with GA-region data lead the GA to better
++# layouts? Same GA as B0 (result_step2/sur30_s*, GA seeds 1-5); only the
++# throughput model changes. 10 runs in parallel.
++cd "$(dirname "$0")/.."
++P=/home/suzlab/miniconda3/bin/python
++OUT=result_step5
++COMMON="--pop_size 100 --generations 500 --disable_cache --use_surrogate --num_agents 30 --solver PBS --metric throughput"
++mkdir -p $OUT
++for m in s5_huber s5_huber_ft; do
++  for s in 1 2 3 4 5; do
++    CUDA_VISIBLE_DEVICES="" $P run_ga.py $COMMON --throughput_model model/${m}_throughput_predictor.keras \
++      --seed $s --output_dir $OUT/ga_${m}_s$s > $OUT/ga_${m}_s$s.log 2>&1 &
++  done
++done
++wait
++echo "=== step5 GA runs done $(date +%T) ==="

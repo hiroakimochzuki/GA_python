@@ -1,0 +1,160 @@
+--- a/bench/analyze_step4.py
++++ b/bench/analyze_step4.py
+@@ -52,6 +52,9 @@
+     # 10/30/50 agents, mean or worst case of pred_N / ref_N
+     "mix_mean": "result_multiN/mix_mean_s*",
+     "mix_min": "result_multiN/mix_min_s*",
++    # GA with RHCR itself as the fitness (PBS, 30 agents, 1000 steps, one RHCR
++    # run per layout, RHCR seed 0 = 1), same GA settings, GA seeds 0-5 (2026-10-20/21)
++    "RHCR": "result/out_pbs100_a30_seed*",
+ }
+ CHECKPOINTS = [10, 25, 50, 100, 200, 300, 400, 499]
+ 
+@@ -66,7 +69,7 @@
+             log = os.path.join(d, "evolution_log.csv")
+             if not os.path.exists(log):
+                 continue
+-            seed = int(re.search(r"_s(\d+)$", d).group(1))
++            seed = int(re.search(r"_s(?:eed)?(\d+)$", d).group(1))
+             df = pd.read_csv(log)
+             df["pred_throughput"] = -df.best_fitness
+             runs[(variant, seed)] = df
+--- a/bench/analyze_multiN_mix.py
++++ b/bench/analyze_multiN_mix.py
+@@ -13,6 +13,10 @@
+   fig3_convergence.png     true throughput at 10/30/50 vs generation
+   fig4_objective.png       multi-N objective (mean over 10/30/50 of value / ref) by
+                            prediction vs by RHCR, per variant
++  fig5_time.png            true throughput at 10/30/50 vs wall-clock time of the GA,
++                           surrogate GAs vs the GA with RHCR as the fitness (variant RHCR)
++  fig6_rhcr_overfit.png    30 agents: the value each GA optimises vs RHCR seed 1 (the
++                           RHCR GA's own seed) and seeds 2-5, per generation
+ 
+ Example:
+   python bench/analyze_multiN_mix.py
+@@ -39,11 +43,12 @@
+     "mNf_50": ("50台で最適化", "#e87ba4"),
+     "S5ft": ("30台で最適化（Step 5 モデル）", "#6250d6"),
+     "B0": ("B0（元のモデル、30台で最適化）", "#898781"),
++    "RHCR": ("RHCR のみの GA（30台で最適化）", "#0b0b0b"),
+ }
+ INK, INK2, GRID, AXIS = "#0b0b0b", "#52514e", "#e1e0d9", "#c3c2b7"
+ SURFACE = "#fcfcfb"
+ TARGET = {"mNf_10": 10, "mNf_30": 30, "mNf_50": 50, "mN2_10": 10, "mN2_30": 30, "mN2_50": 50,
+-          "mN10": 10, "mN30": 30, "mN50": 50, "B0": 30, "S5ft": 30}
++          "mN10": 10, "mN30": 30, "mN50": 50, "B0": 30, "S5ft": 30, "RHCR": 30}
+ 
+ 
+ def load_truth():
+@@ -144,6 +149,17 @@
+                 pv = stats.ttest_rel(p[a][d.index], p[b][d.index]).pvalue
+                 print(f"  N={n}: {a} - {b} = {d.mean():+.3f} ({(d > 0).sum()}/{len(d)} wins, p={pv:.3f})")
+ 
++    # The RHCR GA has GA seeds 0-5, so compare it unpaired (Welch)
++    print("\nRHCR-only GA vs the others (Welch t-test over GA seeds), true throughput:")
++    for n in AGENTS:
++        r = final[(final.N == n) & (final.variant == "RHCR")].truth
++        for b in ("B0", "S5ft", f"mNf_{n}", "mix_mean", "mix_min"):
++            o = final[(final.N == n) & (final.variant == b)].truth
++            if len(o) < 2:
++                continue
++            pv = stats.ttest_ind(r, o, equal_var=False).pvalue
++            print(f"  N={n}: RHCR ({r.mean():.3f}, n={len(r)}) - {b} ({o.mean():.3f}) = {r.mean() - o.mean():+.3f}, p={pv:.3f}")
++
+     # Fig 1: truth / B0 at each N
+     fig, ax = plt.subplots(figsize=(8.6, 4.8))
+     style_axes(ax)
+@@ -212,7 +228,7 @@
+     for ax, n in zip(axes, (10, 30, 50)):
+         style_axes(ax)
+         ends = []
+-        for v in ("B0", f"mNf_{n}", "mix_mean", "mix_min"):
++        for v in ("RHCR", "B0", f"mNf_{n}", "mix_mean", "mix_min"):
+             c = ck[(ck.variant == v) & (ck.N == n)].groupby("generation").truth
+             label, color = STYLE[v]
+             ax.plot(c.mean().index, c.mean().values, color=color, linewidth=2, marker="o", markersize=5,
+@@ -285,8 +301,83 @@
+     fig.savefig(os.path.join(args.out_dir, "fig4_objective.png"), dpi=150)
+     plt.close(fig)
+ 
++    # Fig 5: true throughput vs wall-clock time of the GA
++    from bench.analyze_step4 import read_runs
++    times = pd.concat([df[["generation", "time_seconds"]].assign(variant=v, seed=sd)
++                       for (v, sd), df in read_runs(["RHCR", "B0", "S5ft", "mNf_10", "mNf_30", "mNf_50",
++                                                    "mix_mean", "mix_min"]).items()])
++    ct = truth.merge(times, on=["variant", "seed", "generation"])
++    fig, axes = plt.subplots(1, 3, figsize=(14, 4.4))
++    for ax, n in zip(axes, (10, 30, 50)):
++        style_axes(ax)
++        for v in ("RHCR", "B0", f"mNf_{n}", "mix_mean"):
++            c = ct[(ct.variant == v) & (ct.N == n)].groupby("generation")[["time_seconds", "truth"]].mean()
++            label, color = STYLE[v]
++            ax.plot(c.time_seconds / 3600, c.truth, color=color, linewidth=2, marker="o", markersize=5,
++                    markeredgecolor=SURFACE, linestyle="--" if v == "B0" else "-", label=label)
++        ax.set_xscale("log")
++        ax.set_xlabel("GA の経過時間（時間、対数）")
++        ax.set_title(f"{n}台での真のスループット", color=INK, fontsize=11, loc="left")
++        ax.legend(fontsize=8, frameon=False, loc="lower right", labelcolor=INK2)
++    axes[0].set_ylabel("最良レイアウトの真値（GA シードの平均）")
++    fig.text(0.01, 0.01, "点：世代 10, 25, 50, 100, 200, 300, 400, 499 の最良レイアウト（RHCR シード5本で評価）。"
++             "RHCR のみの GA は1個体を RHCR 1回（PBS、30台、1000ステップ）で評価、GA シード0〜5。"
++             "サロゲートの GA は CPU で15本並行に実行したときの時間。", fontsize=7.5, color=INK2)
++    fig.tight_layout(rect=(0, 0.04, 1, 1))
++    fig.savefig(os.path.join(args.out_dir, "fig5_time.png"), dpi=150)
++    plt.close(fig)
++    print("\nWall-clock time per GA run (hours, mean over seeds) at generation 499:")
++    print((ct[(ct.generation == 499) & (ct.N == 30)].groupby("variant").time_seconds.mean() / 3600).round(2).to_string())
++
++    # Fig 6: what the GA sees vs RHCR on the GA's own seed and on other seeds
++    res = pd.concat([pd.read_csv(os.path.join(PROJECT_ROOT, d, "results.csv"), dtype={"layout_id": str})
++                     for d in ("bench/data/step4",)])
++    res = res[(res.num_agents == 30) & (res.target_step == 1000) & (res.status == "ok")]
++    by_seed = res.assign(own=res.rhcr_seed == 1).groupby(["layout_id", "own"]).throughput.mean().unstack()
++    fig, axes = plt.subplots(1, 2, figsize=(11, 4.2), sharey=True)
++    rows = []
++    for ax, v, seen in zip(axes, ("RHCR", "B0"), ("GA の評価値（RHCR 1回 = シード1）", "GA の評価値（サロゲートの予測）")):
++        style_axes(ax)
++        runs = read_runs([v])
++        g = []
++        for (_, sd), df in runs.items():
++            for gen in sorted(set(ct.generation)):
++                lid = f"{v}_s{sd}_g{gen}"
++                if lid not in by_seed.index or df[df.generation == gen].empty:
++                    continue
++                g.append({"generation": gen, "seen": -df[df.generation == gen].best_fitness.iloc[0],
++                          "own": by_seed.at[lid, True], "other": by_seed.at[lid, False]})
++        g = pd.DataFrame(g).groupby("generation").mean()
++        rows.append(g.assign(variant=v))
++        for col, label, color, ls in (("seen", seen, "#2a78d6", "-"),
++                                      ("own", "RHCR シード1", "#eb6834", "-"),
++                                      ("other", "RHCR シード2〜5 の平均", "#0b0b0b", "-")):
++            ax.plot(g.index, g[col], color=color, linewidth=2, marker="o", markersize=5, markeredgecolor=SURFACE,
++                    linestyle=ls, label=label)
++        # end values (identical ones once), pushed apart so they do not overlap
++        ends = sorted({round(g[c].iloc[-1], 3) for c in ("seen", "own", "other")})
++        ys = []
++        for y in ends:
++            ys.append(max(y, ys[-1] + 0.012) if ys else y)
++        for y, ty in zip(ends, ys):
++            ax.annotate(f"{y:.3f}", (g.index[-1], y), xytext=(g.index[-1] * 1.12, ty), fontsize=8, color=INK2,
++                        va="center")
++        ax.set_xscale("log")
++        ax.set_xlim(8, 1200)
++        ax.set_xlabel("世代")
++        ax.set_title(STYLE[v][0], color=INK, fontsize=11, loc="left")
++        ax.legend(fontsize=8.5, frameon=False, loc="lower right", labelcolor=INK2)
++    axes[0].set_ylabel("最良レイアウトの30台スループット")
++    fig.suptitle("RHCR のみの GA は、評価に使った乱数（シード1）に合わせ込む", color=INK, fontsize=12, x=0.01, ha="left")
++    fig.tight_layout()
++    fig.savefig(os.path.join(args.out_dir, "fig6_rhcr_overfit.png"), dpi=150)
++    plt.close(fig)
++    with pd.option_context("display.float_format", "{:.3f}".format):
++        print("\n30 agents: value the GA optimises vs RHCR seed 1 vs seeds 2-5 (mean over GA seeds)")
++        print(pd.concat(rows).reset_index().set_index(["variant", "generation"]).to_string())
++
+     print(f"\nSaved: {args.out_dir}/final_truth.csv, final_summary.csv, fig1_ratio_to_B0.png, "
+-          f"fig2_pred_vs_rhcr.png, fig3_convergence.png, fig4_objective.png")
++          f"fig2_pred_vs_rhcr.png, fig3_convergence.png, fig4_objective.png, fig5_time.png, fig6_rhcr_overfit.png")
+ 
+ 
+ if __name__ == "__main__":

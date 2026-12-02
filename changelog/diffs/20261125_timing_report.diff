@@ -1,0 +1,169 @@
+--- changelog/orig_20261125/astar_report_template.html	2026-11-25 09:56:43.237953838 +0900
++++ bench/data/astar/report/template.html	2026-11-25 09:57:49.195275926 +0900
+@@ -38,6 +38,7 @@
+ .findings { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 1px; background: var(--rule);
+   border: 1px solid var(--rule); border-radius: 10px; overflow: hidden; }
+ .finding { background: var(--surface); padding: 18px 18px 16px; min-width: 0; }
++.finding.wide { grid-column: 1 / -1; }
+ .finding .k { font-size: 12px; color: var(--ink-3); letter-spacing: 0.06em; }
+ .finding .v { font-family: var(--f-head); font-size: 18px; line-height: 1.45; margin: 6px 0 8px; }
+ .finding p { font-size: 13.5px; color: var(--ink-2); margin: 0; }
+@@ -90,7 +91,7 @@
+ 
+ <main>
+   <header class="col">
+-    <div class="eyebrow">自動倉庫レイアウト GA ・ 評価方法の比較 ・ 2026-11-24</div>
++    <div class="eyebrow">自動倉庫レイアウト GA ・ 評価方法の比較 ・ 2026-11-24（計算時間は 11-25 に追加）</div>
+     <h1>衝突を無視する A* で評価すると、GA はどんなレイアウトを選ぶか</h1>
+     <p class="lede">GA の評価を3通りにして、10〜60台のそれぞれで実際に回した。A*（各エージェントが自分の最短経路を進み、ぶつかり合いを無視する）、RHCR（PBS で衝突を避ける本番と同じシミュレーション）、シグモイド提案（予測モデル）。各 GA の最良レイアウトを、RHCR シード1〜5の平均で確かめた。</p>
+   </header>
+@@ -104,6 +105,8 @@
+       <p>RHCR とシグモイド提案は、平均距離を 10台の約9 から 60台の約11 へ伸ばし、すれ違う余地を残す。</p></div>
+     <div class="finding"><div class="k">10台</div><div class="v">A* でもほぼ通るが、少し低い</div>
+       <p>真値 0.936 対 1.018（p=0.08）。25回中1回が詰まった（0.02）。詰まらなかった回でも 0.92〜1.00。</p></div>
++    <div class="finding wide"><div class="k">計算時間（1コアにそろえて）</div><div class="v">シグモイド ≪ A* ≪ RHCR</div>
++      <p>1本あたり、シグモイド提案 0.4〜0.6 時間、A* 2.5〜12.7 時間、RHCR 6.8〜743 時間。10台でも A* は RHCR の約 2.7 倍速い。</p></div>
+   </section>
+ 
+   <section>
+@@ -135,7 +138,7 @@
+       </div>
+       <div class="legend" id="legend-curve"></div>
+       <div class="panels" id="curves"></div>
+-      <p class="note">経過時間は1本あたりの実時間。並列のさせ方が GA ごとに違う（A* は1本あたり1〜3プロセスで15本同時、RHCR は1本あたり3〜26プロセス、シグモイド提案は15本同時）ので、目安として見てほしい。</p>
++      <p class="note">経過時間は1本あたりの実時間。並列のさせ方が GA ごとに違う（A* は1本あたり1〜3プロセスで15本同時、RHCR は1本あたり3〜26プロセス、シグモイド提案は15本同時）ので、目安として見てほしい。同じ条件にそろえた比較は下の「計算時間」の節。</p>
+     </div>
+   </section>
+ 
+@@ -165,10 +168,22 @@
+   </section>
+ 
+   <section>
++    <div class="col">
++      <h2>計算時間（同じ条件にそろえて）</h2>
++      <p>GA 1本を、1スレッドの1プロセスで物理コア1つに固定して回した場合の時間（縦軸は対数）。シグモイド提案は30本すべてをこの条件で回し直して実測した。A* と RHCR は、GA が評価した約4.3万レイアウトから1本あたり約240件を同じ条件で評価し直し、全体の時間を推定した（評価し直した結果はキャッシュと全件一致）。</p>
++    </div>
++    <div class="chartband">
++      <div class="legend" id="legend-time"></div>
++      <div class="panels" id="time"></div>
++      <p class="note">推定の確かめとして、A* の 10台・60台と RHCR の 10台は1本ずつ丸ごと回し直した。実測と推定の差は −2%〜+7%。シグモイド提案は同時に動くほかのプロセスの種類によって 0.35〜0.59 時間とばらついた（60台の3本は短め）。RHCR の 30〜60台は1本ずつ（30台はキャッシュを作るためシード1を回し直した）。</p>
++    </div>
++  </section>
++
++  <section>
+     <div class="col"><h2>最終の比較</h2>
+-      <p>どれも500世代目（499）の最良。差と p はシグモイド提案との比較（Welch の t 検定）。RHCR の 40〜60台は1本なので検定していない。</p></div>
++      <p>どれも500世代目（499）の最良。差と p はシグモイド提案との比較（Welch の t 検定）。RHCR の 40〜60台は1本なので検定していない。時間は上の節の1コアでの時間。</p></div>
+     <div class="tablewrap"><table>
+-      <thead><tr><th>GA</th><th>本数</th><th>時間／本</th><th>真値（平均）</th><th>最も低い1本</th><th>GA の評価値</th><th>平均距離 d̄</th><th>η</th><th>シグモイドとの差</th><th>p</th></tr></thead>
++      <thead><tr><th>GA</th><th>本数</th><th>1コアでの時間／本</th><th>真値（平均）</th><th>最も低い1本</th><th>GA の評価値</th><th>平均距離 d̄</th><th>η</th><th>シグモイドとの差</th><th>p</th></tr></thead>
+       <tbody id="final"></tbody>
+     </table></div>
+   </section>
+@@ -179,7 +194,8 @@
+       <li><b>A* の評価は、渋滞なしの上限そのもの。</b>評価値は 台数 ÷ d̄ の 0.99〜1.05 倍に収まる。GA はこれを上げるために、入口と出口を近づけ、通路を詰める。</li>
+       <li><b>台数が多いほど崩れ方がひどい。</b>10世代目の真値は 40台 2.08、60台 0.48 で、そこから下がり続けた。最終世代では 50・60台の η が 0.03 で、ほとんどの RHCR 実行が途中で詰まって止まっている。</li>
+       <li><b>渋滞を見る GA は、台数に合わせて距離を選ぶ。</b>RHCR とシグモイド提案は、台数が増えるほど d̄ を長くする（10台 8.8〜9.3 → 60台 11.0〜11.3）。同じ距離の短さを追う A* とは、20台ですでに分かれる。</li>
+-      <li><b>RHCR とシグモイド提案は、どの台数でも同じくらい。</b>差は −0.08〜+0.03 で、有意な差はない。時間はシグモイド提案が1本 0.7〜1.3 時間、RHCR が 2〜72 時間。</li>
++      <li><b>RHCR とシグモイド提案は、どの台数でも同じくらい。</b>差は −0.08〜+0.03 で、有意な差はない。</li>
++      <li><b>計算時間は桁で違う。</b>1コアにそろえると、シグモイド提案は台数によらず1本 0.4〜0.6 時間。A* は台数に比例して 2.5〜12.7 時間（シグモイドの 5〜31 倍）。RHCR は 6.8〜743 時間（12〜1800 倍）。並列の違いで、もとの実時間では 10台の A*（4.1 時間）が RHCR（2.0 時間）より遅く見えていた。</li>
+       <li><b>研究の位置づけとして。</b>以前の FLP（距離だけ）を目的にした GA と同じ結論で、「渋滞を見ない評価では、台数が多いほど逆効果になる」ことを、シミュレーションを使った評価（A*）でも確かめた。</li>
+     </ul>
+   </section>
+@@ -191,11 +207,12 @@
+       <li>A*：RHCR の <code>--solver ASTAR</code>。各エージェントが単独の A* で経路を引き、衝突判定をしない。1回の評価は約1秒（60台）。</li>
+       <li>RHCR：各個体を RHCR 1回（PBS、シード1）で評価。</li>
+       <li>シグモイド提案：Stage 1 に台数つきヒートマップ予測（s1N）、Stage 2 に η を 1.05·sigmoid(L(N) + S(N)·z) で出すモデル（mNf_etaS_s1N）。10・30・50台で学習。</li>
++      <li>計算時間：GA 1本を1スレッドのプロセス1つで物理コア1つ（i9-10940X の CPU 2〜13）に固定し、12本ずつ同時に回した。ハイパースレッドの相方は空けた。A* と RHCR はキャッシュの評価を抜き出して評価し直した比推定（GA 本体の処理 0.07 時間を加算）。</li>
+       <li>真値：各チェックポイントの最良を PBS、RHCR シード1〜5、1000ステップで評価した平均。失敗は0として数える。</li>
+     </ul>
+   </section>
+ 
+-  <footer>データ：<code>bench/data/astar/</code>（<code>curve.csv</code>、<code>final.csv</code>、<code>per_seed.csv</code>、<code>layouts.json</code>、<code>bench/analyze_astar.py</code>）。A* の GA は <code>bench/run_astar_ga.sh</code>、10・30・50台の追加分は <code>bench/run_103050_queue.sh</code>。経緯は <code>changelog/CHANGELOG.md</code> の 2026-11-23 の節。</footer>
++  <footer>データ：<code>bench/data/astar/</code>（<code>curve.csv</code>、<code>final.csv</code>、<code>per_seed.csv</code>、<code>layouts.json</code>、<code>bench/analyze_astar.py</code>）。A* の GA は <code>bench/run_astar_ga.sh</code>、10・30・50台の追加分は <code>bench/run_103050_queue.sh</code>。計算時間は <code>bench/data/timing/</code>（<code>bench/time_same_condition.py</code>）。経緯は <code>changelog/CHANGELOG.md</code> の 2026-11-23・11-24 の節。</footer>
+ </main>
+ 
+ <script>
+@@ -395,18 +412,57 @@
+       const diff = r.diff == null ? "—" : (r.diff >= 0 ? "+" : "−") + Math.abs(r.diff).toFixed(3);
+       const p = r.p == null ? "—" : r.p < 0.001 ? "&lt;0.001" : r.p.toFixed(3);
+       t.innerHTML = `<td><span class="sw" style="background:${col(s.color)}"></span>${s.label}</td><td class="num">${r.k}</td>` +
+-        `<td class="num">${r.h.toFixed(1)} h</td><td class="num ${r.t === top ? "best" : ""}">${fmt(r.t)}</td><td class="num">${fmt(r.min)}</td>` +
++        `<td class="num">${hrs(tmean(s.key, +n))}</td><td class="num ${r.t === top ? "best" : ""}">${fmt(r.t)}</td><td class="num">${fmt(r.min)}</td>` +
+         `<td class="num dim">${fmt(r.f)}</td><td class="num">${fmt(r.d, 2)}</td><td class="num">${fmt(r.eta, 2)}</td><td class="num">${diff}</td><td class="num">${p}</td>`;
+       tb.appendChild(t);
+     });
+   });
+ }
+ 
+-legend("legend-byn", true); legend("legend-curve", true); legend("legend-mech", false);
++function tmean(v, n) { const r = (DATA.timing?.mean || []).find(x => x.v === v && x.n === n); return r ? r.h : null; }
++function hrs(h) { return h == null ? "—" : h < 10 ? h.toFixed(2) + " h" : h.toFixed(0) + " h"; }
++
++// ---- compute time vs N, log scale
++function drawTime() {
++  const P = document.getElementById("time"); P.innerHTML = "";
++  if (!DATA.timing) return;
++  const box = document.createElement("div"); box.className = "panel";
++  const W = 760, H = 330, m = { l: 52, r: 62, t: 14, b: 34 };
++  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "台数ごとの1コアでの計算時間（対数）" });
++  const lo = Math.log10(0.2), hi = Math.log10(1500);
++  const X = n => m.l + 22 + (n - 10) / 50 * (W - m.l - m.r - 44);
++  const Y = v => m.t + (hi - Math.log10(v)) / (hi - lo) * (H - m.t - m.b);
++  [0.3, 1, 3, 10, 30, 100, 300, 1000].forEach(v => {
++    el("line", { x1: m.l, x2: W - m.r, y1: Y(v), y2: Y(v), stroke: "var(--grid)", "stroke-width": 1 }, svg);
++    el("text", { x: m.l - 6, y: Y(v) + 3.5, "text-anchor": "end", class: "tick" }, svg).textContent = v + " h";
++  });
++  [10, 20, 30, 40, 50, 60].forEach(v => el("text", { x: X(v), y: H - m.b + 15, "text-anchor": "middle", class: "tick" }, svg).textContent = v + "台");
++  el("line", { x1: m.l, x2: W - m.r, y1: H - m.b, y2: H - m.b, stroke: "var(--axis)", "stroke-width": 1 }, svg);
++  el("text", { x: W - m.r, y: H - 3, "text-anchor": "end", class: "axlabel" }, svg).textContent = "台数";
++  const off = { ASTAR: -9, RHCR: 0, mNfesS: 9 }, hits = [];
++  SERIES.forEach(s => {
++    DATA.timing.runs.filter(r => r.v === s.key).forEach(r => el("circle", { cx: X(r.n) + off[s.key], cy: Y(r.h), r: 2.6, fill: col(s.color), opacity: 0.45 }, svg));
++    const rows = DATA.timing.mean.filter(r => r.v === s.key).sort((a, b) => a.n - b.n);
++    el("polyline", { points: rows.map(r => `${X(r.n)},${Y(r.h)}`).join(" "), fill: "none", stroke: col(s.color), "stroke-width": 2, "stroke-linejoin": "round" }, svg);
++    rows.forEach(r => { marker(s.shape, X(r.n), Y(r.h), col(s.color), svg, 5); hits.push({ x: X(r.n), y: Y(r.h), r, s }); });
++    const last = rows[rows.length - 1];
++    if (last) el("text", { x: X(last.n) + 18, y: Y(last.h) + 4, class: "tick", "text-anchor": "start" }, svg).textContent = hrs(last.h);
++  });
++  hover(box, svg, W, H, hits, ({ r, s }) => {
++    const sig = tmean("mNfesS", r.n), ast = tmean("ASTAR", r.n);
++    const ratio = s.key !== "mNfesS" && sig ? `<br>シグモイド提案の ${(r.h / sig).toFixed(r.h / sig < 10 ? 1 : 0)} 倍` : "";
++    const ra = s.key === "RHCR" && ast ? `・A* の ${(r.h / ast).toFixed(1)} 倍` : "";
++    const how = s.key === "mNfesS" ? "実測" : "評価し直して推定";
++    return `<b>${s.label}</b>・${r.n}台（${r.k}本、${how}）<br>1本 <b>${hrs(r.h)}</b>${ratio}${ra}`;
++  });
++  box.appendChild(svg); P.appendChild(box);
++}
++
++legend("legend-byn", true); legend("legend-curve", true); legend("legend-mech", false); legend("legend-time", false);
+ const bg = document.getElementById("x-gen"), bh = document.getElementById("x-hours");
+ bg.onclick = () => { st.x = "gen"; bg.setAttribute("aria-pressed", "true"); bh.setAttribute("aria-pressed", "false"); drawCurves(); };
+ bh.onclick = () => { st.x = "hours"; bh.setAttribute("aria-pressed", "true"); bg.setAttribute("aria-pressed", "false"); drawCurves(); };
+ document.getElementById("curve-fit").onchange = e => { st.fit = e.target.checked; drawCurves(); };
+ document.getElementById("byn-fit").onchange = e => { st.bynFit = e.target.checked; drawByN(); };
+-mapControls(); drawByN(); drawCurves(); drawMech(); drawMaps(); finalTable();
++mapControls(); drawByN(); drawCurves(); drawMech(); drawMaps(); finalTable(); drawTime();
+ </script>
+--- changelog/orig_20261125/build_astar_report.py	2026-11-25 09:56:43.239953816 +0900
++++ bench/data/astar/report/build_astar_report.py	2026-11-25 09:56:48.191900556 +0900
+@@ -35,6 +35,19 @@
+     if v in V:
+         data["layouts"][k] = {kk: L[kk] for kk in ("seed", "true", "fitness", "d", "size", "obstacles", "inducts", "ejects")}
+ 
++# compute time under one condition (bench/time_same_condition.py): 1 single-threaded process per core
++T = os.path.join(os.path.dirname(D), "timing")
++if os.path.exists(os.path.join(T, "summary.csv")):
++    tm = pd.read_csv(os.path.join(T, "summary.csv"))
++    tm = tm[tm.variant.isin(V)]
++    data["timing"] = {
++        "runs": [{"n": int(r.N), "v": r.variant, "h": round(r.hours, 4),
++                  "lo": None if pd.isna(r.get("eval_hours_lo")) else round(r.eval_hours_lo + r.hours - r.eval_hours, 4),
++                  "hi": None if pd.isna(r.get("eval_hours_hi")) else round(r.eval_hours_hi + r.hours - r.eval_hours, 4),
++                  "src": "replay" if r.source.startswith("replay") else "full"} for _, r in tm.iterrows()],
++        "mean": [{"n": int(n), "v": v, "h": round(g.hours.mean(), 4), "k": len(g)}
++                 for (n, v), g in tm.groupby(["N", "variant"])]}
++
+ html = open(os.path.join(HERE, "template.html")).read().replace("__DATA__", json.dumps(data, separators=(",", ":")))
+ open(os.path.join(HERE, "index.html"), "w").write(html)
+ print(len(html), "bytes ->", os.path.join(HERE, "index.html"))

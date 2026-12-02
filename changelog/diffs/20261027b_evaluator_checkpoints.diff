@@ -1,0 +1,102 @@
+--- before/src/evaluator.py
++++ after/src/evaluator.py
+@@ -80,15 +80,22 @@
+                 node_id += 1
+ 
+ class RHCREvaluator:
+-    def __init__(self, lifelong_exe="/home/suzlab/search/RHCR/lifelong", tmp_dir="/home/suzlab/search/GA_python/tmp", solver=None, num_agents=None, stop_on_majority_wait=False):
++    def __init__(self, lifelong_exe="/home/suzlab/search/RHCR/lifelong", tmp_dir="/home/suzlab/search/GA_python/tmp", solver=None, num_agents=None, stop_on_majority_wait=False, seed=0, timeout=300):
+         self.lifelong_exe = lifelong_exe
+         self.tmp_dir = os.path.abspath(tmp_dir)
+         self.solver = solver
+         self.num_agents = num_agents
+         self.stop_on_majority_wait = stop_on_majority_wait
++        self.seed = seed
++        self.timeout = timeout
+         os.makedirs(self.tmp_dir, exist_ok=True)
+-        
+-    def evaluate(self, layout_info, individual_id, target_step, save_paths_dir=None, solver_override=None):
++
++    def evaluate(self, layout_info, individual_id, target_step, save_paths_dir=None, solver_override=None, seed=None, checkpoints=None):
++        """Run RHCR for target_step steps.
++
++        checkpoints: optional list of earlier timesteps; the result then also
++        holds 'completed_tasks_at' = {step: tasks finished by that step}.
++        """
+         map_basename = f"{individual_id}.map"
+         map_path = os.path.join(self.tmp_dir, map_basename)
+         scen_path = os.path.join(self.tmp_dir, f"{individual_id}.scen")
+@@ -101,7 +108,8 @@
+         convert_to_grid(map_path, scen_path, grid_path)
+         
+         solver_to_use = solver_override if solver_override else self.solver
+-        
++        seed_to_use = self.seed if seed is None else seed
++
+         command = [
+             self.lifelong_exe,
+             "-m", grid_path,
+@@ -110,7 +118,7 @@
+             "--simulation_window", "5",
+             "--planning_window", "10",
+             "--solver", solver_to_use,
+-            "--seed", "0",
++            "--seed", str(seed_to_use),
+             "-o", output_folder,
+             "--simulation_time", str(target_step),
+             # "--simulation_time", "5100", 
+@@ -125,11 +133,9 @@
+         if os.path.exists(output_folder):
+             shutil.rmtree(output_folder)
+             
+-        # Compute dynamic timeout based on target_step to avoid killing solver early
+-        timeout_val = min(300
+-                          , int(target_step * 2) + 100000
+-                          )
+-            
++        # Wall-clock limit for the whole simulation (seconds)
++        timeout_val = self.timeout
++
+         try:
+             res = subprocess.run(command, capture_output=True, text=True, errors='replace', timeout=timeout_val)
+             if res.returncode != 0:
+@@ -154,10 +160,12 @@
+         if not os.path.exists(solver_csv) or not os.path.exists(tasks_txt):
+             return None
+             
++        checkpoints = sorted(set(checkpoints or []))
+         try:
+             with open(tasks_txt, 'r') as f:
+                 lines = f.readlines()
+             completed_tasks = 0
++            completed_at = {c: 0 for c in checkpoints}
+             for line in lines[1:]:
+                 parts = [p for p in line.split(';') if p.strip()]
+                 for task_entry in parts[1:]:
+@@ -166,6 +174,9 @@
+                         finish_time = int(details[1])
+                         if 0 < finish_time <= target_step:
+                             completed_tasks += 1
++                        for c in checkpoints:
++                            if 0 < finish_time <= c:
++                                completed_at[c] += 1
+         except Exception:
+             return None
+             
+@@ -206,12 +217,15 @@
+         except Exception:
+             pass
+             
+-        return {
++        result = {
+             'completed_tasks': completed_tasks,
+             'total_runtime': total_runtime,
+             'total_cost': total_cost,
+             'count': count
+         }
++        if checkpoints:
++            result['completed_tasks_at'] = completed_at
++        return result
+ 
+ class LLLGEvaluator:
+     def __init__(self, lifelong_exe="/home/suzlab/search/lllg/build/main", tmp_dir="/home/suzlab/search/GA_python/tmp", solver=None, num_agents=None):

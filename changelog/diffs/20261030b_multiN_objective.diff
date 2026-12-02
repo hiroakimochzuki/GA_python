@@ -1,0 +1,544 @@
+--- a/src/surrogate.py
++++ b/src/surrogate.py
+@@ -212,7 +212,8 @@
+     """Evaluate a layout with the saved Stage1 and Stage2 Keras models."""
+ 
+     def __init__(self, heatmap_model_path, throughput_model_path,
+-                 target_step=None, batch_size=32, num_agents=None):
++                 target_step=None, batch_size=32, num_agents=None,
++                 objective_agents=None, objective_refs=None, objective_agg="mean"):
+         self.heatmap_model_path = os.path.abspath(heatmap_model_path)
+         self.throughput_model_path = os.path.abspath(throughput_model_path)
+         self.target_step = target_step
+@@ -220,6 +221,14 @@
+         # Fed to throughput models that take the number of agents as a second
+         # input (train/train_stage2_multiN.py); ignored by the others
+         self.num_agents = num_agents
++        # Multi-N objective (models with agents_input only): predict at every N
++        # in objective_agents and report agg_N(pred_N / ref_N) instead of one
++        # throughput; agg is "mean" or "min" (worst case). The score is still
++        # reported as completed tasks (score * target_step), so the GA treats it
++        # like a throughput. ref_N defaults to the training label mean at N.
++        self.objective_agents = list(objective_agents) if objective_agents else None
++        self.objective_refs = dict(objective_refs) if objective_refs else {}
++        self.objective_agg = objective_agg
+         self._heatmap_model = None
+         self._throughput_model = None
+         self._load_label_metadata()
+@@ -247,6 +256,19 @@
+         self.label_std = float(meta.get("label_std", self.label_std))
+         self.tta = bool(meta.get("tta", self.tta))
+         self.agents_input = bool(meta.get("agents_input", False))
++        if self.objective_agents:
++            if not self.agents_input:
++                raise ValueError("A multi-N objective needs a model that takes the number of agents.")
++            if self.objective_agg not in ("mean", "min"):
++                raise ValueError(f"Unknown multi-N aggregation '{self.objective_agg}'")
++            if self.label != "throughput":
++                raise ValueError("A multi-N objective needs a throughput model.")
++            label_means = {int(k): v for k, v in meta.get("label_mean_per_n", {}).items()}
++            for n in self.objective_agents:
++                self.objective_refs.setdefault(n, label_means.get(n))
++                if not self.objective_refs[n]:
++                    raise ValueError(f"No reference throughput for N={n}; pass objective_refs.")
++            self.num_agents = self.num_agents or self.objective_agents[0]
+         if self.agents_input and not self.num_agents:
+             raise ValueError(f"{self.throughput_model_path} takes the number of agents; pass num_agents.")
+         if self.label not in ("completed_tasks", "throughput"):
+@@ -374,31 +396,46 @@
+             # With TTA, average over the 8 rotations/flips of the grid, as the
+             # model was trained with that augmentation.
+             transforms = [(k, flip) for k in range(4) for flip in (False, True)] if self.tta else [(0, False)]
+-            prediction = 0.0
+-            for k, flip in transforms:
+-                x = np.rot90(combined, k, axes=(1, 2))
+-                if flip:
+-                    x = x[:, :, ::-1]
+-                inputs = [np.ascontiguousarray(x)]
+-                if self.agents_input:
+-                    inputs.append(np.full((len(x), 1), float(self.num_agents), dtype=np.float32))
+-                with tf.device("/CPU:0"):
+-                    out = self._throughput_model(inputs, training=False)
+-                prediction = prediction + np.asarray(out).reshape(-1)
+-            predictions.append(prediction / len(transforms))
++            per_n = []
++            for n in self.objective_agents or [self.num_agents]:
++                prediction = 0.0
++                for k, flip in transforms:
++                    x = np.rot90(combined, k, axes=(1, 2))
++                    if flip:
++                        x = x[:, :, ::-1]
++                    inputs = [np.ascontiguousarray(x)]
++                    if self.agents_input:
++                        inputs.append(np.full((len(x), 1), float(n), dtype=np.float32))
++                    with tf.device("/CPU:0"):
++                        out = self._throughput_model(inputs, training=False)
++                    prediction = prediction + np.asarray(out).reshape(-1)
++                per_n.append(prediction / len(transforms))
++            predictions.append(np.stack(per_n, axis=1))
+         predictions = np.maximum(
+             0.0, np.concatenate(predictions) * self.label_std + self.label_mean
+-        )
++        )  # (layouts, number of N)
++        per_agents = None
++        if self.objective_agents:
++            per_agents = predictions
++            ratios = predictions / np.array([self.objective_refs[n] for n in self.objective_agents])
++            predictions = ratios.mean(axis=1) if self.objective_agg == "mean" else ratios.min(axis=1)
++        else:
++            predictions = predictions[:, 0]
+         if self.label == "throughput":
+             # Report completed tasks over the surrogate horizon so the GA's
+             # metrics treat both kinds of surrogate the same way.
+             predictions = predictions * self.target_step
+ 
+-        return [
++        results = [
+             {
+                 "completed_tasks": float(prediction),
+                 "total_runtime": 0.0,
+                 "total_cost": 0.0,
+             }
+             for prediction in predictions
+-        ]
+\ ファイル末尾に改行がありません
++        ]
++        if per_agents is not None:
++            # Predicted throughput at each N behind the multi-N score
++            for r, row in zip(results, per_agents):
++                r["pred_throughput_per_agents"] = {int(n): float(v) for n, v in zip(self.objective_agents, row)}
++        return results
+\ ファイル末尾に改行がありません
+--- a/src/ga.py
++++ b/src/ga.py
+@@ -31,7 +31,8 @@
+                  throughput_model_path="model/throughput_predictor.keras", surrogate_batch_size=256,
+                  stop_on_majority_wait=False, surrogate_step=None, rhcr_seed=0,
+                  mutation_mode="random", guide_eps=0.2, guide_candidates=4,
+-                 dump_population_every=0, dump_top=20):
++                 dump_population_every=0, dump_top=20,
++                 objective_agents=None, objective_refs=None, objective_agg="mean"):
+         
+         self.seed = seed
+         if seed is not None and seed >= 0:
+@@ -94,6 +95,9 @@
+                 target_step=self.surrogate_step,
+                 batch_size=surrogate_batch_size,
+                 num_agents=num_agents,
++                objective_agents=objective_agents,
++                objective_refs=objective_refs,
++                objective_agg=objective_agg,
+             )
+             self.solver = "SURROGATE"
+         elif metric == "flow_cost":
+@@ -118,7 +122,11 @@
+         # reuse each other's results.
+         if use_surrogate:
+             self.cache_context = "m-" + _file_digest(heatmap_model_path, throughput_model_path)
+-            if self.evaluator.agents_input:
++            if self.evaluator.objective_agents:
++                ev = self.evaluator
++                self.cache_context += "-" + ev.objective_agg + "".join(
++                    f"-a{n}r{ev.objective_refs[n]:g}" for n in ev.objective_agents)
++            elif self.evaluator.agents_input:
+                 self.cache_context += f"-a{num_agents}"
+         elif metric == "flow_cost":
+             self.cache_context = "flp-f" + _file_digest(facilities_path, flows_path)
+--- a/run_ga.py
++++ b/run_ga.py
+@@ -90,6 +90,12 @@
+     parser.add_argument("--dump_population_every", type=int, default=0,
+                         help="Every N generations, save the --dump_top best distinct individuals to population_log.csv (0 = off)")
+     parser.add_argument("--dump_top", type=int, default=20)
++    parser.add_argument("--objective_agents", type=int, nargs="+", default=None,
++                        help="Multi-N objective (surrogate taking N as input): score layouts at all these numbers of agents")
++    parser.add_argument("--objective_refs", type=str, nargs="+", default=None,
++                        help="Reference throughput per N as N:value (e.g. 10:0.934 30:2.541); the score is agg_N(pred_N / ref_N)")
++    parser.add_argument("--objective_agg", type=str, choices=["mean", "min"], default="mean",
++                        help="How the multi-N objective combines the N (mean or worst case)")
+     parser.add_argument("--rhcr_seed", type=int, default=0,
+                         help="Random seed passed to RHCR (--seed); changes start locations and task assignment, so it is part of the cache key. 0 and 1 give the same run (glibc srand)")
+ 
+@@ -194,6 +200,10 @@
+         guide_candidates=args.guide_candidates,
+         dump_population_every=args.dump_population_every,
+         dump_top=args.dump_top,
++        objective_agents=args.objective_agents,
++        objective_refs={int(k): float(v) for k, v in (r.split(":") for r in args.objective_refs)}
++        if args.objective_refs else None,
++        objective_agg=args.objective_agg,
+     )
+ 
+     best_genes, best_fitness = ga.run()
+--- a/bench/analyze_step4.py
++++ b/bench/analyze_step4.py
+@@ -48,14 +48,20 @@
+     "mNf_10": "result_multiN/mNf_a10_s*",
+     "mNf_30": "result_multiN/mNf_a30_s*",
+     "mNf_50": "result_multiN/mNf_a50_s*",
++    # Multi-N objective (option 2, bench/run_multiN_mix_ga.sh): mN2_film scored at
++    # 10/30/50 agents, mean or worst case of pred_N / ref_N
++    "mix_mean": "result_multiN/mix_mean_s*",
++    "mix_min": "result_multiN/mix_min_s*",
+ }
+ CHECKPOINTS = [10, 25, 50, 100, 200, 300, 400, 499]
+ 
+ 
+-def read_runs():
+-    """{(variant, seed): evolution log DataFrame}"""
++def read_runs(variants=None):
++    """{(variant, seed): evolution log DataFrame}, optionally only some variants"""
+     runs = {}
+     for variant, pattern in RUNS.items():
++        if variants and variant not in variants:
++            continue
+         for d in sorted(glob.glob(os.path.join(PROJECT_ROOT, pattern))):
+             log = os.path.join(d, "evolution_log.csv")
+             if not os.path.exists(log):
+@@ -75,7 +81,7 @@
+     with open(os.path.join(args.out_dir, "meta.json"), "w") as f:
+         json.dump(meta, f, indent=2, ensure_ascii=False)
+     rows = []
+-    for (variant, seed), df in read_runs().items():
++    for (variant, seed), df in read_runs(args.variants).items():
+         for gen in args.checkpoints:
+             row = df[df.generation == gen]
+             if row.empty:
+@@ -91,7 +97,7 @@
+ 
+ 
+ def cmd_report(args):
+-    runs = read_runs()
++    runs = read_runs(args.variants)
+     res = pd.read_csv(os.path.join(args.out_dir, "results.csv"), dtype={"layout_id": str})
+     res = res[res.target_step == 1000].copy()
+     res.loc[res.status != "ok", "throughput"] = 0.0  # a failed run delivers nothing
+@@ -169,6 +175,7 @@
+         p = sub.add_parser(name)
+         p.add_argument("--out_dir", default=os.path.join(PROJECT_ROOT, "bench/data/step4"))
+         p.add_argument("--checkpoints", type=int, nargs="+", default=CHECKPOINTS)
++        p.add_argument("--variants", nargs="+", default=None, help="Only these variants (default: all)")
+         p.set_defaults(func=func)
+     args = parser.parse_args()
+     args.func(args)
+--- /dev/null
++++ b/bench/run_multiN_mix_ga.sh
+@@ -0,0 +1,22 @@
++#!/bin/bash
++# Option 2: one GA for all fleet sizes. Same GA as B0 (pop 100, 500 generations,
++# random mutation, GA seeds 1-5); Stage 2 = mN2_film scored at 10, 30 and 50
++# agents. The objective is agg_N(pred_N / ref_N), with ref_N = the final best
++# prediction of the single-N GAs with the same model (result_multiN/mNf_a{N}_s*,
++# mean over seeds), so 1 means "as good as the GA specialised to N".
++#   mix_mean: mean over N      mix_min: worst N
++cd "$(dirname "$0")/.."
++P=/home/suzlab/miniconda3/bin/python
++OUT=result_multiN
++COMMON="--pop_size 100 --generations 500 --disable_cache --use_surrogate --solver PBS --metric throughput \
++ --throughput_model model/mN2_film_throughput_predictor.keras \
++ --objective_agents 10 30 50 --objective_refs 10:0.934 30:2.541 50:3.704"
++mkdir -p $OUT
++for agg in mean min; do
++  for s in 1 2 3 4 5; do
++    CUDA_VISIBLE_DEVICES="" $P run_ga.py $COMMON --objective_agg $agg --seed $s --output_dir $OUT/mix_${agg}_s$s \
++      > $OUT/mix_${agg}_s$s.log 2>&1 &
++  done
++done
++wait
++echo "=== multi-N objective GA runs done $(date +%T) ==="
+--- /dev/null
++++ b/bench/analyze_multiN_mix.py
+@@ -0,0 +1,293 @@
++"""Option 2 (multi-N objective GA) vs the GAs for one number of agents: true
++(RHCR) throughput of the final best layouts at every N, the surrogate's
++prediction against RHCR, and convergence.
++
++Inputs
++  bench/data/step4         checkpoint layouts of every GA, RHCR at 10/30/50 agents
++  bench/data/final_multiN  final (gen 499) layouts of the N-related GAs, RHCR at 20/40
++Outputs (in --out_dir, default bench/data/final_multiN)
++  final_truth.csv          variant, seed, N, true throughput (mean over RHCR seeds 1-5), prediction
++  final_summary.csv        per variant and N: mean/std of truth and of truth / B0
++  fig1_ratio_to_B0.png     true throughput at N = 10..50 relative to B0
++  fig2_pred_vs_rhcr.png    mN2_film prediction vs RHCR, one panel per N
++  fig3_convergence.png     true throughput at 10/30/50 vs generation
++  fig4_objective.png       multi-N objective (mean over 10/30/50 of value / ref) by
++                           prediction vs by RHCR, per variant
++
++Example:
++  python bench/analyze_multiN_mix.py
++"""
++
++import argparse
++import os
++import sys
++
++import numpy as np
++import pandas as pd
++
++PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++sys.path.insert(0, PROJECT_ROOT)
++
++AGENTS = [10, 20, 30, 40, 50]
++# variant -> (label, color). Colors: validated categorical slots 1-6 in this
++# order (adjacent CVD dE >= 9.1); B0 is the neutral reference.
++STYLE = {
++    "mix_mean": ("複数台数GA（平均）", "#2a78d6"),
++    "mix_min": ("複数台数GA（最悪値）", "#eb6834"),
++    "mNf_10": ("10台で最適化", "#1baf7a"),
++    "mNf_30": ("30台で最適化", "#eda100"),
++    "mNf_50": ("50台で最適化", "#e87ba4"),
++    "S5ft": ("30台で最適化（Step 5 モデル）", "#6250d6"),
++    "B0": ("B0（元のモデル、30台で最適化）", "#898781"),
++}
++INK, INK2, GRID, AXIS = "#0b0b0b", "#52514e", "#e1e0d9", "#c3c2b7"
++SURFACE = "#fcfcfb"
++TARGET = {"mNf_10": 10, "mNf_30": 30, "mNf_50": 50, "mN2_10": 10, "mN2_30": 30, "mN2_50": 50,
++          "mN10": 10, "mN30": 30, "mN50": 50, "B0": 30, "S5ft": 30}
++
++
++def load_truth():
++    frames = []
++    for d in ("bench/data/step4", "bench/data/final_multiN"):
++        r = pd.read_csv(os.path.join(PROJECT_ROOT, d, "results.csv"), dtype={"layout_id": str})
++        frames.append(r[(r.target_step == 1000)])
++    res = pd.concat(frames)
++    res.loc[res.status != "ok", "throughput"] = 0.0
++    truth = res.groupby(["layout_id", "num_agents"]).throughput.mean().rename("truth").reset_index()
++    parts = truth.layout_id.str.extract(r"^(?P<variant>.+)_s(?P<seed>\d+)_g(?P<generation>\d+)$")
++    truth = pd.concat([truth, parts], axis=1).dropna(subset=["variant"])
++    truth["seed"] = truth.seed.astype(int)
++    truth["generation"] = truth.generation.astype(int)
++    return truth.rename(columns={"num_agents": "N"})
++
++
++def predictions(layout_ids, out_dir, model):
++    """mN2_film prediction at every N for the final layouts (cached)."""
++    cache = os.path.join(out_dir, "final_pred.csv")
++    if os.path.exists(cache):
++        p = pd.read_csv(cache)
++        if set(layout_ids) <= set(p.layout_id):
++            return p
++    import src.facility as facility
++    from bench.build_benchmark import build_layout_info, str_to_genes
++    from src.surrogate import SurrogateEvaluator
++    layouts = pd.read_csv(os.path.join(out_dir, "layouts.csv"), dtype=str).set_index("layout_id")
++    fac = facility.load_facilities_from_file(os.path.join(PROJECT_ROOT, "dataset/facilities_2_3.yaml"))
++    flow = facility.load_flow_pair_from_file(os.path.join(PROJECT_ROOT, "dataset/flows_2_3.yaml"))
++    infos = [build_layout_info(fac, flow, str_to_genes(layouts.at[lid, "genes"])) for lid in layout_ids]
++    rows = []
++    for n in AGENTS:
++        ev = SurrogateEvaluator(os.path.join(PROJECT_ROOT, "model/filtered_heatmap_predictor.keras"),
++                                os.path.join(PROJECT_ROOT, model), target_step=1000, num_agents=n)
++        for lid, r in zip(layout_ids, ev.evaluate_batch(infos)):
++            rows.append({"layout_id": lid, "N": n, "pred": r["completed_tasks"] / 1000})
++    p = pd.DataFrame(rows)
++    p.to_csv(cache, index=False)
++    return p
++
++
++def style_axes(ax):
++    ax.set_facecolor(SURFACE)
++    ax.grid(True, color=GRID, linewidth=0.6)
++    ax.set_axisbelow(True)
++    for side in ("top", "right"):
++        ax.spines[side].set_visible(False)
++    for side in ("left", "bottom"):
++        ax.spines[side].set_color(AXIS)
++    ax.tick_params(colors=INK2, labelsize=9)
++    ax.xaxis.label.set_color(INK2)
++    ax.yaxis.label.set_color(INK2)
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    parser.add_argument("--out_dir", default=os.path.join(PROJECT_ROOT, "bench/data/final_multiN"))
++    parser.add_argument("--model", default="model/mN2_film_throughput_predictor.keras")
++    args = parser.parse_args()
++
++    import matplotlib
++    matplotlib.use("Agg")
++    import matplotlib.pyplot as plt
++    from scipy import stats
++    plt.rcParams["font.family"] = "Noto Sans CJK JP"
++    plt.rcParams["figure.facecolor"] = SURFACE
++
++    truth = load_truth()
++    final = truth[(truth.generation == 499) & truth.variant.isin(STYLE)].copy()
++    final = final[final.N.isin(AGENTS)]
++    pred = predictions(sorted(final.layout_id.unique()), args.out_dir, args.model)
++    final = final.merge(pred, on=["layout_id", "N"], how="left")
++    b0 = final[final.variant == "B0"].groupby("N").truth.mean()
++    final["ratio_b0"] = final.truth / final.N.map(b0)
++    final.sort_values(["variant", "seed", "N"]).to_csv(os.path.join(args.out_dir, "final_truth.csv"), index=False)
++
++    summary = final.groupby(["variant", "N"]).agg(truth_mean=("truth", "mean"), truth_std=("truth", "std"),
++                                                  ratio_b0_mean=("ratio_b0", "mean"), ratio_b0_std=("ratio_b0", "std"),
++                                                  pred_mean=("pred", "mean"), n=("seed", "count")).reset_index()
++    summary.to_csv(os.path.join(args.out_dir, "final_summary.csv"), index=False)
++    table = summary.pivot(index="variant", columns="N", values="truth_mean").loc[list(STYLE)]
++    table["平均（B0比）"] = summary.pivot(index="variant", columns="N", values="ratio_b0_mean").loc[list(STYLE)].mean(axis=1)
++    table["最悪（B0比）"] = summary.pivot(index="variant", columns="N", values="ratio_b0_mean").loc[list(STYLE)].min(axis=1)
++    with pd.option_context("display.width", 200, "display.float_format", "{:.3f}".format):
++        print("True throughput of the final best layout (mean over GA seeds 1-5 of the mean over RHCR seeds 1-5)")
++        print(table.to_string())
++
++    print("\nPaired comparison over GA seeds (same seed), true throughput:")
++    piv = final.pivot_table(index=["N", "seed"], columns="variant", values="truth")
++    for n in AGENTS:
++        p = piv.loc[n]
++        for a in ("mix_mean", "mix_min"):
++            for b in ("B0", f"mNf_{n}" if f"mNf_{n}" in p else None):
++                if b is None:
++                    continue
++                d = (p[a] - p[b]).dropna()
++                pv = stats.ttest_rel(p[a][d.index], p[b][d.index]).pvalue
++                print(f"  N={n}: {a} - {b} = {d.mean():+.3f} ({(d > 0).sum()}/{len(d)} wins, p={pv:.3f})")
++
++    # Fig 1: truth / B0 at each N
++    fig, ax = plt.subplots(figsize=(8.6, 4.8))
++    style_axes(ax)
++    ax.axhline(1.0, color=STYLE["B0"][1], linewidth=1.5, linestyle="--", zorder=1)
++    ax.text(AGENTS[-1] + 2.8, 1.003, "B0 = 1", color=INK2, fontsize=9, ha="right", va="bottom")
++    offsets = np.linspace(-1.2, 1.2, len(STYLE) - 1)
++    for off, v in zip(offsets, [v for v in STYLE if v != "B0"]):
++        s = summary[summary.variant == v].set_index("N").loc[AGENTS]
++        label, color = STYLE[v]
++        x = np.array(AGENTS) + off
++        ax.errorbar(x, s.ratio_b0_mean, yerr=s.ratio_b0_std, color=color, linewidth=2, marker="o", markersize=7,
++                    markeredgecolor=SURFACE, markeredgewidth=1.5, capsize=0, elinewidth=1.2, label=label, zorder=3)
++    ax.set_xticks(AGENTS)
++    ax.set_xticklabels([f"{n}台" for n in AGENTS])
++    ax.set_xlim(AGENTS[0] - 4, AGENTS[-1] + 3)
++    ax.set_xlabel("RHCR で評価した台数（20台・40台はどの GA も目的にしていない）")
++    ax.set_ylabel("真のスループット（B0 との比）")
++    ax.set_title("GA の最終世代の最良レイアウトを、各台数で RHCR 評価した結果", color=INK, fontsize=12, loc="left")
++    ax.legend(loc="lower left", fontsize=8.5, frameon=False, ncol=2, labelcolor=INK2)
++    fig.text(0.01, 0.01, "点：GA のシード5本の平均（各レイアウトは RHCR シード5本の平均）、縦線：シード間の標準偏差。"
++             "単一台数の GA と複数台数の GA は mN2_film モデル。", fontsize=7.5, color=INK2)
++    fig.tight_layout(rect=(0, 0.03, 1, 1))
++    fig.savefig(os.path.join(args.out_dir, "fig1_ratio_to_B0.png"), dpi=150)
++    plt.close(fig)
++
++    # Fig 2: prediction vs RHCR per N
++    fig, axes = plt.subplots(1, len(AGENTS), figsize=(15, 3.7))
++    groups = [("単一台数の GA", lambda v: v.startswith("mNf_"), STYLE["B0"][1]),
++              (STYLE["mix_mean"][0], lambda v: v == "mix_mean", STYLE["mix_mean"][1]),
++              (STYLE["mix_min"][0], lambda v: v == "mix_min", STYLE["mix_min"][1])]
++    for ax, n in zip(axes, AGENTS):
++        style_axes(ax)
++        d = final[(final.N == n) & (final.variant.str.startswith("mNf_") | final.variant.str.startswith("mix_"))]
++        lo, hi = min(d.truth.min(), d.pred.min()), max(d.truth.max(), d.pred.max())
++        pad = (hi - lo) * 0.08
++        ax.plot([lo - pad, hi + pad], [lo - pad, hi + pad], color=AXIS, linewidth=1, zorder=1)
++        for label, sel, color in groups:
++            g = d[d.variant.map(sel)]
++            if label == "単一台数の GA":
++                own = g.variant.map(TARGET) == n
++                ax.scatter(g.pred[own], g.truth[own], s=46, color=color, edgecolor=SURFACE, linewidth=1.5,
++                           label="単一台数の GA（この台数が目的）", zorder=3)
++                ax.scatter(g.pred[~own], g.truth[~own], s=46, facecolor="none", edgecolor=color, linewidth=1.3,
++                           label="単一台数の GA（他の台数が目的）", zorder=3)
++            else:
++                ax.scatter(g.pred, g.truth, s=46, color=color, edgecolor=SURFACE, linewidth=1.5, label=label, zorder=4)
++        tau = stats.kendalltau(d.pred, d.truth)[0]
++        mae = (d.pred - d.truth).abs().mean()
++        ax.set_title(f"{n}台　τ={tau:.2f}　MAE={mae:.3f}", color=INK, fontsize=10, loc="left")
++        ax.set_xlim(lo - pad, hi + pad)
++        ax.set_ylim(lo - pad, hi + pad)
++        ax.set_xlabel("予測（mN2_film）")
++        if n == AGENTS[0]:
++            ax.set_ylabel("RHCR（シード5本の平均）")
++    handles, labels = axes[0].get_legend_handles_labels()
++    fig.legend(handles, labels, loc="lower center", ncol=4, fontsize=9, frameon=False, labelcolor=INK2)
++    fig.suptitle("サロゲートの予測と RHCR の真値（最終世代の最良レイアウト、灰色の線は y = x）", color=INK,
++                 fontsize=12, x=0.01, ha="left")
++    fig.tight_layout(rect=(0, 0.08, 1, 0.95))
++    fig.savefig(os.path.join(args.out_dir, "fig2_pred_vs_rhcr.png"), dpi=150)
++    plt.close(fig)
++
++    # Fig 3: convergence at 10/30/50
++    fig, axes = plt.subplots(1, 3, figsize=(14, 4.2))
++    ck = truth[truth.variant.isin(STYLE)]
++    for ax, n in zip(axes, (10, 30, 50)):
++        style_axes(ax)
++        ends = []
++        for v in ("B0", f"mNf_{n}", "mix_mean", "mix_min"):
++            c = ck[(ck.variant == v) & (ck.N == n)].groupby("generation").truth
++            label, color = STYLE[v]
++            ax.plot(c.mean().index, c.mean().values, color=color, linewidth=2, marker="o", markersize=5,
++                    markeredgecolor=SURFACE, linestyle="--" if v == "B0" else "-", label=label)
++            ends.append((c.mean().iloc[-1], c.mean().index[-1]))
++        # end values, pushed apart so they do not overlap
++        lo, hi = ax.get_ylim()
++        gap = (hi - lo) * 0.045
++        ys = []
++        for y, _ in sorted(ends):
++            ys.append(max(y, ys[-1] + gap) if ys else y)
++        for (y, x), ty in zip(sorted(ends), ys):
++            ax.annotate(f"{y:.3f}", (x, y), xytext=(x * 1.12, ty), fontsize=8, color=INK2, va="center")
++        ax.set_xscale("log")
++        ax.set_xlim(8, 1000)
++        ax.set_xlabel("世代")
++        ax.set_title(f"{n}台での真のスループット", color=INK, fontsize=11, loc="left")
++        ax.legend(fontsize=8, frameon=False, loc="lower right", labelcolor=INK2)
++    axes[0].set_ylabel("最良レイアウトの真値（GA シード5本の平均）")
++    fig.tight_layout()
++    fig.savefig(os.path.join(args.out_dir, "fig3_convergence.png"), dpi=150)
++    plt.close(fig)
++    # Fig 4: the multi-N objective scored by the surrogate and by RHCR. ref_N
++    # for the prediction = the GA's --objective_refs; for RHCR = the best true
++    # value of the single-N GAs (mNf_N) at N.
++    refs_pred = {10: 0.934, 30: 2.541, 50: 3.704}
++    refs_true = summary[summary.variant.isin(["mNf_10", "mNf_30", "mNf_50"])].groupby("N").truth_mean.max()
++    d = final[final.N.isin(refs_pred)].copy()
++    d["sp"] = d.pred / d.N.map(refs_pred)
++    d["st"] = d.truth / d.N.map(refs_true)
++    obj = d.groupby(["variant", "seed"])[["sp", "st"]].mean().groupby("variant").agg(["mean", "std"])
++    obj.columns = [f"{a}_{b}" for a, b in obj.columns]
++    obj.to_csv(os.path.join(args.out_dir, "objective_scores.csv"))
++    print("\nMulti-N objective (mean over 10/30/50 of value / ref): prediction vs RHCR")
++    print(obj.round(3).to_string())
++    # Slope chart: each variant's score by prediction (left) and by RHCR (right).
++    # mNf_10 (0.88 on both sides) is left out so the close ones stay readable.
++    show = [v for v in STYLE if v != "mNf_10"]
++    fig, ax = plt.subplots(figsize=(7.4, 5.4))
++    style_axes(ax)
++    ax.grid(False, axis="x")
++
++    def spread(vals, gap):
++        order = np.argsort(vals)
++        out = np.array(vals, dtype=float)
++        for i in range(1, len(order)):
++            out[order[i]] = max(out[order[i]], out[order[i - 1]] + gap)
++        return out
++
++    left = [obj.at[v, "sp_mean"] for v in show]
++    right = [obj.at[v, "st_mean"] for v in show]
++    for v, yl, yr in zip(show, left, right):
++        label, color = STYLE[v]
++        ax.plot([0, 1], [yl, yr], color=color, linewidth=2.2, linestyle="--" if v == "B0" else "-",
++                marker="o", markersize=8, markeredgecolor=SURFACE, markeredgewidth=1.5, zorder=3)
++    for v, y, ty in zip(show, left, spread(left, 0.0018)):
++        ax.annotate(f"{STYLE[v][0]}  {y:.3f}", (0, y), xytext=(-0.06, ty), fontsize=8.5, color=INK2,
++                    ha="right", va="center")
++    for v, y, ty in zip(show, right, spread(right, 0.0018)):
++        ax.annotate(f"{y:.3f}  {STYLE[v][0]}", (1, y), xytext=(1.06, ty), fontsize=8.5, color=INK2,
++                    ha="left", va="center")
++    ax.set_xlim(-1.25, 2.25)
++    ax.set_xticks([0, 1])
++    ax.set_xticklabels(["予測（mN2_film）", "RHCR（真値）"], fontsize=10, color=INK)
++    ax.set_ylabel("目的関数値：10/30/50台での「参照値との比」の平均")
++    ax.set_title("複数台数の目的関数：予測では複数台数GAが最良、真値では B0 が最良", color=INK, fontsize=11, loc="left")
++    fig.text(0.01, 0.01, "参照値：予測は GA に与えた値（単一台数 GA の最終予測）、RHCR は単一台数 GA の最良の真値。"
++             "GA シード5本の平均。10台で最適化（0.88）は省略。", fontsize=7.5, color=INK2)
++    fig.tight_layout(rect=(0, 0.03, 1, 1))
++    fig.savefig(os.path.join(args.out_dir, "fig4_objective.png"), dpi=150)
++    plt.close(fig)
++
++    print(f"\nSaved: {args.out_dir}/final_truth.csv, final_summary.csv, fig1_ratio_to_B0.png, "
++          f"fig2_pred_vs_rhcr.png, fig3_convergence.png, fig4_objective.png")
++
++
++if __name__ == "__main__":
++    main()

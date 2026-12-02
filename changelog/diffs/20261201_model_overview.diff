@@ -1,0 +1,437 @@
+--- /dev/null	2026-11-16 13:18:16.712015141 +0900
++++ bench/data/model_overview/sigmoid_model.html	2026-12-01 13:11:18.902177894 +0900
+@@ -0,0 +1,434 @@
++<title>シグモイド代理モデルの構造</title>
++<meta name="claude:viewport-fit-sides" content="cover">
++<link rel="preconnect" href="https://fonts.googleapis.com">
++<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400;500;700&family=IBM+Plex+Mono:wght@400;500&display=swap">
++<style>
++/* Layout: one reading column; wide diagrams scroll inside their own frame on phones */
++:root {
++  --bg: #f6f8fa; --panel: #ffffff; --fg: #1b232c; --muted: #5b6875; --line: #c9d2db;
++  --accent: #0d7a71; --accent-soft: #e0f2ef; --n: #b0630c; --n-soft: #fbefe1;
++  --s1: #86b2dc; --s2: #5f97cf; --s3: #3e7cbd; --s4: #2a62a0; --s5: #1b4a80; --s6: #10325a;
++  --font-body: "Noto Sans JP", "Hiragino Sans", "Yu Gothic", system-ui, sans-serif;
++  --font-mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
++}
++@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
++  --bg: #11161c; --panel: #18202a; --fg: #e3e9ef; --muted: #98a6b4; --line: #34414f;
++  --accent: #4cc3b6; --accent-soft: #15322f; --n: #e3a452; --n-soft: #3a2a15;
++  --s1: #3c6ea6; --s2: #4f86c0; --s3: #69a0d6; --s4: #88b8e6; --s5: #a9cff2; --s6: #d3e7fb;
++  color-scheme: dark } }
++:root[data-theme="dark"] {
++  --bg: #11161c; --panel: #18202a; --fg: #e3e9ef; --muted: #98a6b4; --line: #34414f;
++  --accent: #4cc3b6; --accent-soft: #15322f; --n: #e3a452; --n-soft: #3a2a15;
++  --s1: #3c6ea6; --s2: #4f86c0; --s3: #69a0d6; --s4: #88b8e6; --s5: #a9cff2; --s6: #d3e7fb;
++  color-scheme: dark }
++body { background: var(--bg); color: var(--fg); font-family: var(--font-body); line-height: 1.75; }
++.wrap { max-width: 1040px; margin: 0 auto; padding-block: 40px 64px;
++  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px));
++  display: grid; gap: 44px; }
++header { display: grid; gap: 10px; }
++.eyebrow { font-family: var(--font-mono); font-size: 12px; letter-spacing: .06em; color: var(--muted); }
++h1 { font-size: clamp(24px, 4vw, 32px); line-height: 1.35; margin: 0; text-wrap: balance; }
++h2 { font-size: 20px; margin: 0; text-wrap: balance; }
++p { margin: 0; max-width: 46em; }
++.lead { color: var(--muted); }
++section { display: grid; gap: 14px; min-width: 0; }
++code, .mono { font-family: var(--font-mono); font-size: .92em; }
++.formula { font-family: var(--font-mono); font-size: 15px; background: var(--accent-soft); color: var(--fg);
++  border-left: 3px solid var(--accent); padding: 10px 14px; border-radius: 4px; overflow-x: auto; }
++figure { margin: 0; display: grid; gap: 10px; min-width: 0; }
++.frame { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px; overflow-x: auto; }
++.frame svg { display: block; width: 100%; height: auto; min-width: 760px; }
++.frame.chart { max-width: 760px; }
++.frame.chart svg { min-width: 0; }
++figcaption { font-size: 13px; color: var(--muted); max-width: 60em; }
++ul { margin: 0; padding-left: 1.3em; display: grid; gap: 4px; max-width: 46em; }
++table { border-collapse: collapse; font-size: 14px; font-variant-numeric: tabular-nums; width: 100%; }
++.tbl { overflow-x: auto; }
++th, td { padding: 6px 10px; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap; }
++th:first-child, td:first-child { text-align: left; }
++th { color: var(--muted); font-weight: 500; font-size: 13px; }
++.two { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 20px; }
++.two > * { min-width: 0; }
++.legend { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 13px; color: var(--muted); }
++.legend span { display: inline-flex; align-items: center; gap: 6px; }
++.legend svg { width: 26px; height: 8px; }
++.tip { position: absolute; pointer-events: none; background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
++  padding: 6px 10px; font-size: 12px; font-family: var(--font-mono); line-height: 1.5; box-shadow: 0 2px 8px rgb(0 0 0 / .12); }
++.chartbox { position: relative; }
++footer { font-size: 12px; color: var(--muted); border-top: 1px solid var(--line); padding-top: 14px; }
++
++/* SVG parts, colored from the tokens */
++.box { fill: var(--panel); stroke: var(--fg); stroke-width: 1.2; }
++.box.soft { stroke: var(--line); }
++.box.acc { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 1.8; }
++.box.nbox { fill: var(--n-soft); stroke: var(--n); }
++.t { fill: var(--fg); font-family: var(--font-body); font-size: 13px; font-weight: 700; }
++.s { fill: var(--muted); font-family: var(--font-body); font-size: 11px; }
++.m { fill: var(--fg); font-family: var(--font-mono); font-size: 11.5px; }
++.lab { fill: var(--muted); font-family: var(--font-body); font-size: 11px; }
++.nlab { fill: var(--n); font-family: var(--font-body); font-size: 11px; font-weight: 500; }
++.edge { stroke: var(--fg); stroke-width: 1.3; fill: none; }
++.nedge { stroke: var(--n); stroke-width: 1.4; fill: none; }
++.dedge { stroke: var(--muted); stroke-width: 1.2; fill: none; stroke-dasharray: 5 4; }
++.tta { fill: none; stroke: var(--accent); stroke-width: 1; stroke-dasharray: 3 4; }
++.ttalab { fill: var(--accent); font-family: var(--font-body); font-size: 11px; }
++.ah { fill: var(--fg); } .ahn { fill: var(--n); } .ahd { fill: var(--muted); }
++.cell0 { fill: var(--panel); stroke: var(--line); stroke-width: .6; }
++.cellO { fill: var(--fg); } .cellI { fill: var(--accent); } .cellE { fill: var(--n); }
++.grid line { stroke: var(--line); stroke-width: 1; }
++.axis text { fill: var(--muted); font-family: var(--font-mono); font-size: 11px; }
++.axis line, .axis path { stroke: var(--line); }
++.cap { stroke: var(--muted); stroke-dasharray: 2 3; stroke-width: 1; }
++.cross { stroke: var(--muted); stroke-width: 1; }
++</style>
++
++<div class="wrap">
++<header>
++  <div class="eyebrow">mNf_etaS_s1N ／ GA の「シグモイド提案（mNfesS）」で使う代理モデル</div>
++  <h1>シグモイド代理モデルの構造</h1>
++  <p class="lead">レイアウトと台数 N から、RHCR を 1000 ステップ回したときのスループットを予測します。GA はこの予測値を評価値にして、RHCR の代わりに使います。</p>
++</header>
++
++<section>
++  <h2>全体の流れ</h2>
++  <figure>
++    <div class="frame">
++    <svg viewBox="0 0 1320 345" role="img" aria-label="レイアウトから Stage 1 で混雑の地図を予測し、元のレイアウトと合わせた 6 チャンネルを Stage 2 の CNN に入れてスコア z を出し、シグモイドで η に変換し、N/d を掛けてスループットにする流れ。台数 N は Stage 1、Stage 2、シグモイドの係数、N/d の4か所に入る。">
++      <defs>
++        <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" class="ah"/></marker>
++        <marker id="an" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" class="ahn"/></marker>
++        <marker id="ad" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" class="ahd"/></marker>
++      </defs>
++
++      <!-- TTA frame around the model part -->
++      <rect class="tta" x="170" y="92" width="850" height="158" rx="10"/>
++      <text class="ttalab" x="1012" y="86" text-anchor="end">この枠の中を、グリッドを回転・反転した 8 通りで計算して平均（TTA）</text>
++
++      <!-- d bus (top) -->
++      <path class="dedge" d="M60 105 V40 H1120 V103" marker-end="url(#ad)"/>
++      <text class="lab" x="590" y="33" text-anchor="middle">d ＝ Induct → Eject の平均最短距離（レイアウトから BFS で計算）</text>
++
++      <!-- raw 3ch skip to concat -->
++      <path class="edge" d="M120 105 V70 H580 V138" marker-end="url(#a)"/>
++      <text class="lab" x="350" y="64" text-anchor="middle">元のレイアウト 3ch もそのまま渡す</text>
++
++      <!-- A layout -->
++      <rect class="box" x="20" y="105" width="120" height="130" rx="6"/>
++      <text class="t" x="80" y="126" text-anchor="middle">レイアウト</text>
++      <g transform="translate(56 136)">
++        <rect class="cell0" x="0" y="0" width="8" height="8"/><rect class="cellO" x="8" y="0" width="8" height="8"/><rect class="cell0" x="16" y="0" width="8" height="8"/><rect class="cell0" x="24" y="0" width="8" height="8"/><rect class="cellO" x="32" y="0" width="8" height="8"/><rect class="cell0" x="40" y="0" width="8" height="8"/>
++        <rect class="cellI" x="0" y="8" width="8" height="8"/><rect class="cellO" x="8" y="8" width="8" height="8"/><rect class="cell0" x="16" y="8" width="8" height="8"/><rect class="cell0" x="24" y="8" width="8" height="8"/><rect class="cellO" x="32" y="8" width="8" height="8"/><rect class="cellE" x="40" y="8" width="8" height="8"/>
++        <rect class="cell0" x="0" y="16" width="8" height="8"/><rect class="cell0" x="8" y="16" width="8" height="8"/><rect class="cell0" x="16" y="16" width="8" height="8"/><rect class="cell0" x="24" y="16" width="8" height="8"/><rect class="cell0" x="32" y="16" width="8" height="8"/><rect class="cell0" x="40" y="16" width="8" height="8"/>
++        <rect class="cellI" x="0" y="24" width="8" height="8"/><rect class="cell0" x="8" y="24" width="8" height="8"/><rect class="cellO" x="16" y="24" width="8" height="8"/><rect class="cellO" x="24" y="24" width="8" height="8"/><rect class="cell0" x="32" y="24" width="8" height="8"/><rect class="cellE" x="40" y="24" width="8" height="8"/>
++        <rect class="cell0" x="0" y="32" width="8" height="8"/><rect class="cell0" x="8" y="32" width="8" height="8"/><rect class="cell0" x="16" y="32" width="8" height="8"/><rect class="cell0" x="24" y="32" width="8" height="8"/><rect class="cell0" x="32" y="32" width="8" height="8"/><rect class="cell0" x="40" y="32" width="8" height="8"/>
++      </g>
++      <text class="m" x="80" y="196" text-anchor="middle">18×18 × 3ch</text>
++      <text class="s" x="80" y="213" text-anchor="middle">障害物 / Induct / Eject</text>
++      <text class="s" x="80" y="227" text-anchor="middle">を 1・0 で表す</text>
++
++      <!-- B Stage 1 -->
++      <path class="edge" d="M140 170 H183" marker-end="url(#a)"/>
++      <rect class="box" x="185" y="105" width="150" height="130" rx="6"/>
++      <text class="t" x="260" y="138" text-anchor="middle">Stage 1</text>
++      <text class="s" x="260" y="160" text-anchor="middle">U-Net</text>
++      <text class="s" x="260" y="177" text-anchor="middle">混雑の地図を予測</text>
++      <text class="s" x="260" y="194" text-anchor="middle">279 万パラメータ</text>
++      <text class="m" x="260" y="218" text-anchor="middle">s1N_heatmap</text>
++
++      <!-- C heatmaps -->
++      <path class="edge" d="M335 150 H358 V122 H378" marker-end="url(#a)"/>
++      <path class="edge" d="M335 180 H358 V169 H378" marker-end="url(#a)"/>
++      <rect class="box soft" x="380" y="105" width="125" height="34" rx="5"/>
++      <text class="t" x="442" y="127" text-anchor="middle" style="font-size:12px">通過マップ p</text>
++      <rect class="box soft" x="380" y="152" width="125" height="34" rx="5"/>
++      <text class="t" x="442" y="174" text-anchor="middle" style="font-size:12px">滞在マップ s</text>
++      <rect class="box soft" x="380" y="200" width="125" height="35" rx="5"/>
++      <text class="t" x="442" y="215" text-anchor="middle" style="font-size:12px">衝突マップ</text>
++      <text class="m" x="442" y="230" text-anchor="middle" style="font-size:10.5px">2ps / (p+s)</text>
++      <path class="edge" d="M372 140 V198" style="stroke-width:1" marker-end="url(#a)"/>
++
++      <!-- D concat -->
++      <path class="edge" d="M505 122 H525 V155 H543" marker-end="url(#a)"/>
++      <path class="edge" d="M505 169 H543" marker-end="url(#a)"/>
++      <path class="edge" d="M505 217 H525 V185 H543" marker-end="url(#a)"/>
++      <rect class="box" x="545" y="140" width="70" height="60" rx="6"/>
++      <text class="t" x="580" y="166" text-anchor="middle">結合</text>
++      <text class="m" x="580" y="186" text-anchor="middle">6ch</text>
++
++      <!-- E Stage 2 -->
++      <path class="edge" d="M615 170 H658" marker-end="url(#a)"/>
++      <text class="lab" x="636" y="162" text-anchor="middle">18×18</text>
++      <rect class="box" x="660" y="105" width="150" height="130" rx="6"/>
++      <text class="t" x="735" y="138" text-anchor="middle">Stage 2 CNN</text>
++      <text class="s" x="735" y="160" text-anchor="middle">畳み込み 3 ブロック</text>
++      <text class="s" x="735" y="177" text-anchor="middle">＋ 全結合 256 → 64 → 1</text>
++      <text class="s" x="735" y="194" text-anchor="middle">36.5 万パラメータ</text>
++      <text class="m" x="735" y="218" text-anchor="middle">下の図で詳しく</text>
++
++      <!-- F sigmoid head -->
++      <path class="edge" d="M810 170 H853" marker-end="url(#a)"/>
++      <text class="lab" x="831" y="162" text-anchor="middle">z</text>
++      <rect class="box acc" x="855" y="105" width="150" height="130" rx="6"/>
++      <text class="t" x="930" y="138" text-anchor="middle">シグモイド出力</text>
++      <text class="m" x="930" y="164" text-anchor="middle">η = 1.05·σ(</text>
++      <text class="m" x="930" y="181" text-anchor="middle">L(N) + S(N)·z )</text>
++      <text class="s" x="930" y="204" text-anchor="middle">0 &lt; η &lt; 1.05 に収まる</text>
++      <text class="s" x="930" y="220" text-anchor="middle">L, S は N の 1 次式</text>
++
++      <!-- G times N/d -->
++      <path class="edge" d="M1005 170 H1048" marker-end="url(#a)"/>
++      <text class="lab" x="1026" y="162" text-anchor="middle">η</text>
++      <rect class="box" x="1050" y="105" width="110" height="130" rx="6"/>
++      <text class="t" x="1105" y="138" text-anchor="middle">× N / d</text>
++      <text class="s" x="1105" y="162" text-anchor="middle">混雑なしの上限</text>
++      <text class="s" x="1105" y="178" text-anchor="middle">を掛けて戻す</text>
++      <text class="t" x="1105" y="212" text-anchor="middle" style="font-size:12px">スループット</text>
++
++      <!-- H output -->
++      <path class="edge" d="M1160 170 H1203" marker-end="url(#a)"/>
++      <rect class="box" x="1205" y="130" width="100" height="80" rx="6"/>
++      <text class="t" x="1255" y="160" text-anchor="middle">GA の評価値</text>
++      <text class="m" x="1255" y="184" text-anchor="middle">−スループット</text>
++
++      <!-- N bus (bottom) -->
++      <rect class="box nbox" x="20" y="285" width="120" height="40" rx="6"/>
++      <text class="t" x="80" y="310" text-anchor="middle" style="fill:var(--n)">台数 N</text>
++      <path class="nedge" d="M140 305 H1090"/>
++      <path class="nedge" d="M260 305 V237" marker-end="url(#an)"/>
++      <path class="nedge" d="M735 305 V237" marker-end="url(#an)"/>
++      <path class="nedge" d="M930 305 V237" marker-end="url(#an)"/>
++      <path class="nedge" d="M1090 305 V237" marker-end="url(#an)"/>
++      <text class="nlab" x="268" y="290">FiLM（各畳み込みの後）</text>
++      <text class="nlab" x="743" y="290">FiLM ＋ 全結合に加える</text>
++      <text class="nlab" x="938" y="290">L(N), S(N)</text>
++      <text class="nlab" x="1098" y="290">N / d の N</text>
++    </svg>
++    </div>
++    <figcaption>台数 N は 4 か所で入ります（橙の線）。Stage 1 と Stage 2 は N に応じて特徴を伸縮・平行移動し（FiLM）、シグモイドの位置 L と傾き S も N で決まり、最後に混雑なしの上限 N / d を掛けます。d は予測ではなく、レイアウトから直接計算します。</figcaption>
++  </figure>
++</section>
++
++<section>
++  <h2>Stage 2 の中身</h2>
++  <figure>
++    <div class="frame">
++    <svg viewBox="0 0 1120 300" role="img" aria-label="Stage 2 の CNN。18×18×6 の入力を 3 つの畳み込みブロック（32、64、128 チャンネル）に通し、各ブロックの後で台数の埋め込み e による FiLM をかける。平均プーリングの後、全結合 256 と 64 に e の項を足し、スコア z を 1 つ出す。">
++      <defs>
++        <marker id="b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" class="ah"/></marker>
++        <marker id="bn" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" class="ahn"/></marker>
++      </defs>
++      <text class="lab" x="455" y="38" text-anchor="middle">各ブロック：反射パディング → 3×3 畳み込み → BatchNorm → ReLU を 2 回</text>
++      <path class="dedge" d="M150 46 H710" style="stroke-dasharray:2 3"/>
++
++      <rect class="box" x="10" y="80" width="100" height="70" rx="6"/>
++      <text class="t" x="60" y="108" text-anchor="middle">入力</text>
++      <text class="m" x="60" y="130" text-anchor="middle">18×18×6</text>
++
++      <path class="edge" d="M110 115 H148" marker-end="url(#b)"/>
++      <rect class="box" x="150" y="80" width="130" height="70" rx="6"/>
++      <text class="t" x="215" y="108" text-anchor="middle">ブロック 1</text>
++      <text class="m" x="215" y="130" text-anchor="middle">32ch · 18×18</text>
++
++      <path class="edge" d="M280 115 H338" marker-end="url(#b)"/>
++      <text class="lab" x="309" y="106" text-anchor="middle">MaxPool</text>
++      <rect class="box" x="340" y="80" width="130" height="70" rx="6"/>
++      <text class="t" x="405" y="108" text-anchor="middle">ブロック 2</text>
++      <text class="m" x="405" y="130" text-anchor="middle">64ch · 9×9</text>
++
++      <path class="edge" d="M470 115 H528" marker-end="url(#b)"/>
++      <text class="lab" x="499" y="106" text-anchor="middle">MaxPool</text>
++      <rect class="box" x="530" y="80" width="130" height="70" rx="6"/>
++      <text class="t" x="595" y="108" text-anchor="middle">ブロック 3</text>
++      <text class="m" x="595" y="130" text-anchor="middle">128ch · 4×4</text>
++
++      <path class="edge" d="M660 115 H698" marker-end="url(#b)"/>
++      <rect class="box" x="700" y="80" width="100" height="70" rx="6"/>
++      <text class="t" x="750" y="108" text-anchor="middle">平均プーリング</text>
++      <text class="m" x="750" y="130" text-anchor="middle">128</text>
++
++      <path class="edge" d="M800 115 H828" marker-end="url(#b)"/>
++      <rect class="box" x="830" y="80" width="100" height="70" rx="6"/>
++      <text class="t" x="880" y="108" text-anchor="middle">全結合 256</text>
++      <text class="s" x="880" y="128" text-anchor="middle">ReLU</text>
++      <text class="s" x="880" y="142" text-anchor="middle">Dropout 0.3</text>
++
++      <path class="edge" d="M930 115 H958" marker-end="url(#b)"/>
++      <rect class="box" x="960" y="80" width="80" height="70" rx="6"/>
++      <text class="t" x="1000" y="108" text-anchor="middle">全結合 64</text>
++      <text class="s" x="1000" y="130" text-anchor="middle">ReLU</text>
++
++      <path class="edge" d="M1040 115 H1068" marker-end="url(#b)"/>
++      <rect class="box acc" x="1070" y="90" width="44" height="50" rx="6"/>
++      <text class="t" x="1092" y="121" text-anchor="middle">z</text>
++
++      <!-- FiLM / add nodes -->
++      <g>
++        <rect class="box nbox" x="180" y="178" width="70" height="28" rx="5"/><text class="nlab" x="215" y="197" text-anchor="middle">FiLM</text>
++        <rect class="box nbox" x="370" y="178" width="70" height="28" rx="5"/><text class="nlab" x="405" y="197" text-anchor="middle">FiLM</text>
++        <rect class="box nbox" x="560" y="178" width="70" height="28" rx="5"/><text class="nlab" x="595" y="197" text-anchor="middle">FiLM</text>
++        <rect class="box nbox" x="845" y="178" width="70" height="28" rx="5"/><text class="nlab" x="880" y="197" text-anchor="middle">＋ N の項</text>
++        <rect class="box nbox" x="965" y="178" width="70" height="28" rx="5"/><text class="nlab" x="1000" y="197" text-anchor="middle">＋ N の項</text>
++      </g>
++      <path class="nedge" d="M215 178 V152" marker-end="url(#bn)"/>
++      <path class="nedge" d="M405 178 V152" marker-end="url(#bn)"/>
++      <path class="nedge" d="M595 178 V152" marker-end="url(#bn)"/>
++      <path class="nedge" d="M880 178 V152" marker-end="url(#bn)"/>
++      <path class="nedge" d="M1000 178 V152" marker-end="url(#bn)"/>
++
++      <rect class="box nbox" x="10" y="240" width="140" height="44" rx="6"/>
++      <text class="nlab" x="80" y="259" text-anchor="middle" style="font-weight:700">埋め込み e</text>
++      <text class="m" x="80" y="276" text-anchor="middle" style="font-size:10.5px">Dense32((N−30)/20)</text>
++      <path class="nedge" d="M150 262 H1000"/>
++      <path class="nedge" d="M215 262 V208" marker-end="url(#bn)"/>
++      <path class="nedge" d="M405 262 V208" marker-end="url(#bn)"/>
++      <path class="nedge" d="M595 262 V208" marker-end="url(#bn)"/>
++      <path class="nedge" d="M880 262 V208" marker-end="url(#bn)"/>
++      <path class="nedge" d="M1000 262 V208" marker-end="url(#bn)"/>
++      <text class="m" x="300" y="236" style="fill:var(--n);font-size:10.5px">x ← x·(1+γ(e)) + β(e)</text>
++      <text class="m" x="680" y="236" style="fill:var(--n);font-size:10.5px">h ← Dense(h) + Dense_N(e)</text>
++    </svg>
++    </div>
++    <figcaption>N を入れる部分（γ、β、Dense_N）はすべて 0 から学習を始めます。そのため学習開始時の出力は、台数を入れない元のモデル（eta_huber_ft）と同じになります。畳み込みと全結合の重みもそのモデルからコピーして始めます。</figcaption>
++  </figure>
++</section>
++
++<section>
++  <h2>シグモイド出力：z から η へ</h2>
++  <div class="formula">η = 1.05 · sigmoid( L(N) + S(N) · z )　　L(N) = 1.414 − 0.870 n,　log S(N) = −0.471 + 0.631 n,　n = (N − 30) / 20</div>
++  <p>η は「混雑がないときの上限 N / d」に対する実際のスループットの割合です。L(N) がシグモイドの中心の位置を、S(N) が傾きの大きさを決めます。台数が増えると中心が下がって η が小さくなり、傾きが大きくなってレイアウトの良し悪しが η の差として大きく出ます。係数は学習後の値です。初期値は学習データの台数ごとのロジット η/1.05 の平均と標準偏差に引いた直線（L = 1.418 − 1.004n、log S = −0.471 + 0.687n）で、そこから CNN と一緒に学習しました。傾きの変化はほとんど weight decay によるものです。学習ラベルを RHCR シード 1〜5 の平均にすると、ばらつきが小さくなり S が小さくなります（log S の切片 −0.729）。</p>
++  <figure>
++    <div class="legend" id="legend"></div>
++    <div class="frame chart"><div class="chartbox" id="chartbox">
++      <svg id="chart" viewBox="0 0 660 340" role="img" aria-label="スコア z に対する η の曲線を 10 台から 60 台まで描いたもの。どの台数でも η は 0 から 1.05 の間に収まり、台数が増えるほど曲線が下にずれて傾きが大きくなる。"></svg>
++      <div class="tip" id="tip" hidden></div>
++    </div></div>
++    <figcaption>実線は学習に使った台数（10、30、50 台）、破線は学習していない台数（20、40 台は間、60 台は外側）です。シグモイドで包んでいるので、学習範囲の外の 60 台でも η が負になったり 1.05 を超えたりしません。z は学習を始めた時点で平均 0、標準偏差 1 くらいになるように合わせてあります。</figcaption>
++  </figure>
++  <div class="tbl">
++    <table>
++      <thead><tr><th>台数 N</th><th>L(N)</th><th>S(N)</th><th>z = 0 の η</th><th>z = −2 〜 +2 の η</th><th>学習データの η 平均</th></tr></thead>
++      <tbody id="ltable"></tbody>
++    </table>
++  </div>
++</section>
++
++<section class="two">
++  <div style="display:grid;gap:12px">
++    <h2>学習</h2>
++    <ul>
++      <li><b>レイアウト：</b>ランダム 10,013 個（<code>bench/data/trainset</code>）と GA の途中のレイアウト 2,000 個（<code>bench/data/ga_train</code>、GA シード 11〜20）</li>
++      <li><b>台数：</b>10、30、50 台</li>
++      <li><b>正解：</b>RHCR（PBS、1000 ステップ、シード 1 の 1 本）のスループットを N / d で割った η（学習した 11/12 の時点で、学習データにはシード 1 しかなかった）</li>
++      <li><b>検証用：</b>D_val 1,002 個と GA シード 19〜20 の 392 個は学習に使わない</li>
++      <li><b>損失と最適化：</b>N ごとの標準偏差でそろえた Huber 損失、AdamW（学習率 3e-4、2 エポックのウォームアップの後コサイン減衰）、バッチ 64、40 エポック</li>
++      <li><b>選び方：</b>検証データの Kendall τ の平均が最もよい 23 エポック目（CPU で約 42 分）</li>
++      <li><b>Stage 1：</b>同じレイアウトの RHCR（シード 1）の通過・滞在ヒートマップで別に学習（SSIM＋log-cosh、重み付き MSE）</li>
++    </ul>
++  </div>
++  <div style="display:grid;gap:12px;align-content:start">
++    <h2>検証データでの精度</h2>
++    <div class="tbl">
++      <table>
++        <thead><tr><th>Kendall τ</th><th>10 台</th><th>30 台</th><th>50 台</th></tr></thead>
++        <tbody>
++          <tr><td>ランダム（D_val, 1,002 個）</td><td>0.795</td><td>0.760</td><td>0.620</td></tr>
++          <tr><td>GA の途中（392 個）</td><td>0.642</td><td>0.666</td><td>0.643</td></tr>
++        </tbody>
++      </table>
++    </div>
++    <p style="font-size:13px;color:var(--muted)">Kendall τ は 2 つのレイアウトの良し悪しの順番がどれだけ当たるかを表し、1 が完全です。R² は 0.20〜0.84 で、値そのものよりも順番を重視して選んだモデルです。</p>
++    <h2 style="margin-top:8px">GA での使い方</h2>
++    <p style="font-size:14px">1 世代の 100 個体をまとめて予測し、−スループットを評価値にします（<code>src/surrogate.py</code> の <code>SurrogateEvaluator</code>）。1 世代約 1.75 秒、500 世代で約 18 分です（1 スレッドで単独に回した場合）。</p>
++  </div>
++</section>
++
++<footer>
++  コード：train/train_stage2_multiN.py（モデルと学習）、train/train_stage1_multiN.py（Stage 1）、src/surrogate.py（GA での予測）。
++  モデル：model/mNf_etaS_s1N_throughput_predictor.keras、model/s1N_heatmap_predictor.keras。2026-12-01 作成。
++</footer>
++</div>
++
++<script>
++(function () {
++  const A = [1.413741946220398, -0.8698114156723022];  // L(N) = a0 + a1 n
++  const B = [-0.47112590074539185, 0.6305384635925293]; // log S(N) = b0 + b1 n
++  const ETA_MAX = 1.05;
++  const TRAIN_MEAN = {10: 0.954, 30: 0.863, 50: 0.616};
++  const NS = [10, 20, 30, 40, 50, 60];
++  const trained = n => n === 10 || n === 30 || n === 50;
++  const nn = N => (N - 30) / 20;
++  const L = N => A[0] + A[1] * nn(N);
++  const S = N => Math.exp(B[0] + B[1] * nn(N));
++  const eta = (N, z) => ETA_MAX / (1 + Math.exp(-(L(N) + S(N) * z)));
++  const col = i => `var(--s${i + 1})`;
++
++  const svg = document.getElementById('chart');
++  const NSV = 'http://www.w3.org/2000/svg';
++  const W = 660, H = 340, m = {l: 50, r: 20, t: 16, b: 42};
++  const zx = z => m.l + (z + 3) / 6 * (W - m.l - m.r);
++  const ey = e => H - m.b - e / 1.1 * (H - m.t - m.b);
++  const el = (tag, attrs, parent) => { const e = document.createElementNS(NSV, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); (parent || svg).appendChild(e); return e; };
++
++  const g = el('g', {class: 'grid'});
++  const ax = el('g', {class: 'axis'});
++  for (let e = 0; e <= 1.0001; e += 0.2) {
++    el('line', {x1: m.l, x2: W - m.r, y1: ey(e), y2: ey(e)}, g);
++    el('text', {x: m.l - 8, y: ey(e) + 4, 'text-anchor': 'end'}, ax).textContent = e.toFixed(1);
++  }
++  for (let z = -3; z <= 3; z++) {
++    el('text', {x: zx(z), y: H - m.b + 18, 'text-anchor': 'middle'}, ax).textContent = (z > 0 ? '+' : '') + z;
++  }
++  el('text', {x: (m.l + W - m.r) / 2, y: H - 6, 'text-anchor': 'middle'}, ax).textContent = 'スコア z';
++  el('text', {x: 14, y: m.t + 8}, ax).textContent = 'η';
++  el('line', {x1: m.l, x2: W - m.r, y1: ey(ETA_MAX), y2: ey(ETA_MAX), class: 'cap'});
++  el('text', {x: W - m.r - 4, y: ey(ETA_MAX) - 5, 'text-anchor': 'end', style: 'fill:var(--muted);font-size:11px;font-family:var(--font-body)'}).textContent = '上限 η_max = 1.05';
++
++  NS.forEach((N, i) => {
++    let d = '';
++    for (let k = 0; k <= 120; k++) { const z = -3 + 6 * k / 120; d += (k ? 'L' : 'M') + zx(z).toFixed(1) + ' ' + ey(eta(N, z)).toFixed(1); }
++    el('path', {d, fill: 'none', stroke: col(i), 'stroke-width': 2, 'stroke-dasharray': trained(N) ? '' : '6 4', 'stroke-linecap': 'round'});
++  });
++  // z = 0 markers
++  NS.forEach((N, i) => el('circle', {cx: zx(0), cy: ey(eta(N, 0)), r: 4, fill: col(i), stroke: 'var(--panel)', 'stroke-width': 2}));
++
++  // legend
++  const lg = document.getElementById('legend');
++  NS.forEach((N, i) => {
++    const s = document.createElement('span');
++    s.innerHTML = `<svg viewBox="0 0 26 8" aria-hidden="true"><line x1="1" y1="4" x2="25" y2="4" stroke="${col(i)}" stroke-width="2.5" ${trained(N) ? '' : 'stroke-dasharray="5 3"'}/></svg>${N} 台${trained(N) ? '' : '（未学習）'}`;
++    lg.appendChild(s);
++  });
++
++  // table
++  const tb = document.getElementById('ltable');
++  NS.forEach(N => {
++    const tr = document.createElement('tr');
++    tr.innerHTML = `<td>${N}${trained(N) ? '' : '（未学習）'}</td><td>${L(N).toFixed(3)}</td><td>${S(N).toFixed(3)}</td><td>${eta(N, 0).toFixed(3)}</td><td>${eta(N, -2).toFixed(3)} 〜 ${eta(N, 2).toFixed(3)}</td><td>${TRAIN_MEAN[N] !== undefined ? TRAIN_MEAN[N].toFixed(3) : '—'}</td>`;
++    tb.appendChild(tr);
++  });
++
++  // hover crosshair + tooltip
++  const cross = el('line', {y1: m.t, y2: H - m.b, class: 'cross', visibility: 'hidden'});
++  const dots = NS.map((N, i) => el('circle', {r: 3.5, fill: col(i), stroke: 'var(--panel)', 'stroke-width': 1.5, visibility: 'hidden'}));
++  const hit = el('rect', {x: m.l, y: m.t, width: W - m.l - m.r, height: H - m.t - m.b, fill: 'transparent'});
++  const tip = document.getElementById('tip'), box = document.getElementById('chartbox');
++  function move(ev) {
++    const r = svg.getBoundingClientRect();
++    const x = (ev.clientX - r.left) / r.width * W;
++    const z = Math.max(-3, Math.min(3, (x - m.l) / (W - m.l - m.r) * 6 - 3));
++    cross.setAttribute('x1', zx(z)); cross.setAttribute('x2', zx(z)); cross.setAttribute('visibility', 'visible');
++    NS.forEach((N, i) => { dots[i].setAttribute('cx', zx(z)); dots[i].setAttribute('cy', ey(eta(N, z))); dots[i].setAttribute('visibility', 'visible'); });
++    tip.innerHTML = `z = ${z.toFixed(2)}<br>` + NS.slice().reverse().map(N => `${String(N).padStart(2)} 台  η = ${eta(N, z).toFixed(3)}`).join('<br>');
++    tip.hidden = false;
++    const br = box.getBoundingClientRect();
++    let left = ev.clientX - br.left + 14;
++    if (left + tip.offsetWidth > br.width) left = ev.clientX - br.left - tip.offsetWidth - 14;
++    tip.style.left = Math.max(0, left) + 'px';
++    tip.style.top = Math.max(0, ev.clientY - br.top - tip.offsetHeight / 2) + 'px';
++  }
++  function leave() { cross.setAttribute('visibility', 'hidden'); dots.forEach(d => d.setAttribute('visibility', 'hidden')); tip.hidden = true; }
++  hit.addEventListener('pointermove', move);
++  hit.addEventListener('pointerdown', move);
++  hit.addEventListener('pointerleave', leave);
++})();
++</script>

@@ -1,0 +1,225 @@
+--- before/run_ga.py
++++ after/run_ga.py
+@@ -75,12 +75,14 @@
+                         help="Saved Stage1 heatmap model path")
+     parser.add_argument("--throughput_model", type=str, default="model/filtered_throughput_predictor.keras",
+                         help="Saved Stage2 completed-task model path")
+-    parser.add_argument("--surrogate_step", type=int, default=1,
++    parser.add_argument("--surrogate_step", type=int, default=None,
+                         help="Simulation horizon the surrogate's completed-task prediction corresponds to, used to convert it to throughput (default: --target_step)")
+     parser.add_argument("--surrogate_batch_size", type=int, default=126,
+                         help="Surrogate inference batch size")
+     parser.add_argument("--stop_on_majority_wait", action="store_true",
+                         help="Stop RHCR when a majority of agents wait at the same timestep")
++    parser.add_argument("--rhcr_seed", type=int, default=0,
++                        help="Random seed passed to RHCR (--seed); changes start locations and task assignment, so it is part of the cache key. 0 and 1 give the same run (glibc srand)")
+ 
+ 
+     args = parser.parse_args()
+@@ -127,6 +129,7 @@
+     if args.enable_timeout:
+         print(f"  Timeout (s):     {args.timeout_seconds}")
+     print(f"  Num Agents:      {args.num_agents}")
++    print(f"  RHCR Seed:       {args.rhcr_seed}")
+     print(f"  Cache Disabled:  {args.disable_cache}")
+     if not args.disable_cache:
+         print(f"  Cache File:      {args.cache_file}")
+@@ -174,12 +177,14 @@
+         throughput_model_path=args.throughput_model,
+         surrogate_batch_size=args.surrogate_batch_size,
+         stop_on_majority_wait=args.stop_on_majority_wait,
+-        surrogate_step=args.surrogate_step
++        surrogate_step=args.surrogate_step,
++        rhcr_seed=args.rhcr_seed,
+     )
+ 
+     best_genes, best_fitness = ga.run()
+ 
+     save_run_config(run_config_path, args, {
++        "cache_context": ga.cache_context,
+         "started_at": started_at.isoformat(timespec="seconds"),
+         "finished_at": datetime.now().isoformat(timespec="seconds"),
+         "elapsed_seconds": round(time.time() - run_start, 2),
+--- before/src/ga.py
++++ after/src/ga.py
+@@ -2,12 +2,24 @@
+ import os
+ import json
+ import time
++import hashlib
+ from concurrent.futures import ThreadPoolExecutor, as_completed
+ import src.facility as facility
+ import src.discrete as discrete
+ import src.mapf_problem as mapf_problem
+ import src.evaluator as evaluator
+ 
++
++def _file_digest(*paths):
++    """Short hash of the contents of the given files (used in cache keys)."""
++    h = hashlib.sha1()
++    for path in paths:
++        with open(path, 'rb') as f:
++            for chunk in iter(lambda: f.read(1 << 20), b''):
++                h.update(chunk)
++    return h.hexdigest()[:8]
++
++
+ class GeneticAlgorithm:
+     def __init__(self, facilities_path, flows_path, pop_size, generations,
+                  pc, pm_swap, pm_pose, tournament_size, elite_size,
+@@ -16,7 +28,7 @@
+                  stagnation_patience=None, enable_timeout=False, timeout_seconds=3600, num_agents=10, disable_cache=False, num_workers=1,
+                  use_surrogate=False, heatmap_model_path="model/heatmap_predictor.keras",
+                  throughput_model_path="model/throughput_predictor.keras", surrogate_batch_size=256,
+-                 stop_on_majority_wait=False, surrogate_step=None):
++                 stop_on_majority_wait=False, surrogate_step=None, rhcr_seed=0):
+         
+         self.seed = seed
+         if seed is not None and seed >= 0:
+@@ -77,26 +89,41 @@
+                 solver=solver,
+                 num_agents=num_agents,
+                 stop_on_majority_wait=stop_on_majority_wait,
++                seed=rhcr_seed,
+             )
+-        
+-        # Load cache (keys are "solver:genes" format, e.g. "ASTAR:1,2,3,4,5")
++
++        # Everything besides solver/step/genes that changes an evaluation result.
++        # It is part of the cache key so that runs with other conditions never
++        # reuse each other's results.
++        if use_surrogate:
++            self.cache_context = "m-" + _file_digest(heatmap_model_path, throughput_model_path)
++        else:
++            self.cache_context = f"a{num_agents}-s{rhcr_seed}-f{_file_digest(facilities_path, flows_path)}"
++            if stop_on_majority_wait:
++                self.cache_context += "-w"
++
++        # Load cache (keys are "SOLVER:target_step:context:gene1,gene2,...")
++        # Entries written before the context was added are kept in the file
++        # under the "legacy" context but are never hit.
+         self.cache = {}
+         if not self.disable_cache and cache_file and os.path.exists(cache_file):
+             try:
+                 with open(cache_file, 'r') as f:
+                     cached_data = json.load(f)
+                     for k, v in cached_data.items():
+-                        if k.count(':') >= 2:
+-                            # Format: "SOLVER:target_step:gene1,gene2,..."
+-                            solver_part, step_part, genes_part = k.split(':', 2)
+-                            cache_key = (solver_part, int(step_part)) + tuple(map(int, genes_part.split(',')))
+-                        elif ':' in k:
+-                            # Format: "SOLVER:gene1,gene2,..."
+-                            solver_part, genes_part = k.split(':', 1)
+-                            cache_key = (solver_part, self.max_target_step) + tuple(map(int, genes_part.split(',')))
++                        parts = k.split(':')
++                        if len(parts) == 4:
++                            # Format: "SOLVER:target_step:context:gene1,gene2,..."
++                            cache_key = (parts[0], int(parts[1]), parts[2]) + tuple(map(int, parts[3].split(',')))
++                        elif len(parts) == 3:
++                            # Old format: "SOLVER:target_step:gene1,gene2,..."
++                            cache_key = (parts[0], int(parts[1]), "legacy") + tuple(map(int, parts[2].split(',')))
++                        elif len(parts) == 2:
++                            # Old format: "SOLVER:gene1,gene2,..."
++                            cache_key = (parts[0], self.max_target_step, "legacy") + tuple(map(int, parts[1].split(',')))
+                         else:
+-                            # Legacy format: "gene1,gene2,..." — treat as unknown solver
+-                            cache_key = ('LEGACY', self.max_target_step) + tuple(map(int, k.split(',')))
++                            # Oldest format: "gene1,gene2,..." — unknown solver
++                            cache_key = ('LEGACY', self.max_target_step, "legacy") + tuple(map(int, k.split(',')))
+                         self.cache[cache_key] = v
+                 print(f"Loaded {len(self.cache)} entries from cache file: {cache_file}")
+             except Exception as e:
+@@ -111,16 +138,18 @@
+         try:
+             serializable_cache = {}
+             for k, v in self.cache.items():
+-                # k is (solver, target_step, gene1, gene2, ...)
+-                solver_name = k[0]
+-                step_val = k[1]
+-                genes_str = ",".join(map(str, k[2:]))
+-                serializable_cache[f"{solver_name}:{step_val}:{genes_str}"] = v
++                # k is (solver, target_step, context, gene1, gene2, ...)
++                solver_name, step_val, context = k[0], k[1], k[2]
++                genes_str = ",".join(map(str, k[3:]))
++                serializable_cache[f"{solver_name}:{step_val}:{context}:{genes_str}"] = v
+             with open(self.cache_file, 'w') as f:
+                 json.dump(serializable_cache, f, indent=2)
+         except Exception as e:
+             print(f"Failed to save cache: {e}")
+-            
++
++    def _cache_key(self, genes):
++        return (self.solver, self.current_target_step, self.cache_context) + tuple(genes)
++
+     def generate_random_individual(self):
+         num_facilities = len(self.facilities)
+         genes = []
+@@ -157,7 +186,7 @@
+         return population
+ 
+     def evaluate_fitness(self, genes, individual_id):
+-        key = (self.solver, self.current_target_step) + tuple(genes)
++        key = self._cache_key(genes)
+         if not self.disable_cache and key in self.cache:
+             res = self.cache[key]
+             if res is None:
+@@ -200,7 +229,7 @@
+         fitnesses = [None] * len(population)
+         pending = {}  # key -> (layout_info, indices of individuals sharing it)
+         for idx, genes in enumerate(population):
+-            key = (self.solver, self.current_target_step) + tuple(genes)
++            key = self._cache_key(genes)
+             if key in pending:
+                 pending[key][1].append(idx)
+                 continue
+@@ -407,7 +436,7 @@
+             
+             # Count cache hits first
+             for ind in population:
+-                key = (self.solver, self.current_target_step) + tuple(ind)
++                key = self._cache_key(ind)
+                 if not self.disable_cache and key in self.cache:
+                     cache_hits += 1
+             
+--- before/src/evaluator.py
++++ after/src/evaluator.py
+@@ -80,15 +80,16 @@
+                 node_id += 1
+ 
+ class RHCREvaluator:
+-    def __init__(self, lifelong_exe="/home/suzlab/search/RHCR/lifelong", tmp_dir="/home/suzlab/search/GA_python/tmp", solver=None, num_agents=None, stop_on_majority_wait=False):
++    def __init__(self, lifelong_exe="/home/suzlab/search/RHCR/lifelong", tmp_dir="/home/suzlab/search/GA_python/tmp", solver=None, num_agents=None, stop_on_majority_wait=False, seed=0):
+         self.lifelong_exe = lifelong_exe
+         self.tmp_dir = os.path.abspath(tmp_dir)
+         self.solver = solver
+         self.num_agents = num_agents
+         self.stop_on_majority_wait = stop_on_majority_wait
++        self.seed = seed
+         os.makedirs(self.tmp_dir, exist_ok=True)
+-        
+-    def evaluate(self, layout_info, individual_id, target_step, save_paths_dir=None, solver_override=None):
++
++    def evaluate(self, layout_info, individual_id, target_step, save_paths_dir=None, solver_override=None, seed=None):
+         map_basename = f"{individual_id}.map"
+         map_path = os.path.join(self.tmp_dir, map_basename)
+         scen_path = os.path.join(self.tmp_dir, f"{individual_id}.scen")
+@@ -101,7 +102,8 @@
+         convert_to_grid(map_path, scen_path, grid_path)
+         
+         solver_to_use = solver_override if solver_override else self.solver
+-        
++        seed_to_use = self.seed if seed is None else seed
++
+         command = [
+             self.lifelong_exe,
+             "-m", grid_path,
+@@ -110,7 +112,7 @@
+             "--simulation_window", "5",
+             "--planning_window", "10",
+             "--solver", solver_to_use,
+-            "--seed", "0",
++            "--seed", str(seed_to_use),
+             "-o", output_folder,
+             "--simulation_time", str(target_step),
+             # "--simulation_time", "5100", 

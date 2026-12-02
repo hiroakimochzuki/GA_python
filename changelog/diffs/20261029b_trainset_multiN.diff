@@ -1,0 +1,220 @@
+--- a/src/evaluator.py
++++ b/src/evaluator.py
+@@ -105,7 +105,12 @@
+         save_map_file(layout_info['obstacles'], layout_info['grid_size'], map_path)
+         save_scenario_file(layout_info['agents'], map_basename, layout_info['grid_size'], scen_path)
+         
+-        convert_to_grid(map_path, scen_path, grid_path)
++        if layout_info.get('grid_file'):
++            # An existing RHCR grid (e.g. the CNN training layouts): use it as is,
++            # so the station ids, and hence RHCR's random task draws, match it
++            shutil.copyfile(layout_info['grid_file'], grid_path)
++        else:
++            convert_to_grid(map_path, scen_path, grid_path)
+         
+         solver_to_use = solver_override if solver_override else self.solver
+         seed_to_use = self.seed if seed is None else seed
+--- a/bench/build_benchmark.py
++++ b/bench/build_benchmark.py
+@@ -26,6 +26,8 @@
+ from concurrent.futures import ThreadPoolExecutor, as_completed
+ from datetime import datetime
+ 
++import numpy as np
++
+ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ sys.path.insert(0, PROJECT_ROOT)
+ 
+@@ -60,6 +62,52 @@
+     return mapf_problem.create_layout(layout, flow, discrete.CELL_SIZE)
+ 
+ 
++def image_to_layout_info(img):
++    """layout_info of a model-input image (obstacle / source / goal channels,
++    indexed [x, y]; src.surrogate.layout_info_to_model_input). Used for the
++    CNN training layouts, which exist only as images. Sources and goals are
++    paired in sorted order: RHCR only uses which cells are Induct / Eject
++    (convert_to_grid), so the pairing changes the station ids but not the task
++    distribution."""
++    img = np.asarray(img)
++    if img.shape[0] == 3:
++        img = img.transpose(1, 2, 0)
++    cells = [sorted(map(tuple, np.argwhere(img[..., c] > 0.5).tolist())) for c in range(3)]
++    obstacles, sources, goals = set(cells[0]), cells[1], cells[2]
++    if not sources or not goals:
++        return None
++    n = max(len(sources), len(goals))
++    agents = [(sources[i % len(sources)], goals[i % len(goals)]) for i in range(n)]
++    return {"obstacles": obstacles, "agents": agents, "io_locations": sources + goals,
++            "grid_size": tuple(img.shape[:2])}
++
++
++_IMAGES = {}
++
++
++def layout_info_of(row, facilities, flow, meta):
++    """layout_info of a layouts.csv row: from its genes, or for "img:<index>"
++    rows from the image pickle named in meta.json (args.image_pkl). When meta
++    also names the original grids (args.grid_dir, args.map_names_pkl), RHCR
++    runs on <grid_dir>/<name>/<name>.grid itself."""
++    if row["genes"].startswith("img:"):
++        import pickle
++        args = meta["args"]
++        i = int(row["genes"][4:])
++        if "images" not in _IMAGES:
++            with open(args["image_pkl"], "rb") as f:
++                _IMAGES["images"] = np.asarray(pickle.load(f))
++            if args.get("map_names_pkl"):
++                with open(args["map_names_pkl"], "rb") as f:
++                    _IMAGES["names"] = pickle.load(f)
++        info = image_to_layout_info(_IMAGES["images"][i])
++        if info is not None and args.get("grid_dir"):
++            name = _IMAGES["names"][i]
++            info["grid_file"] = os.path.join(args["grid_dir"], name, f"{name}.grid")
++        return info
++    return build_layout_info(facilities, flow, str_to_genes(row["genes"]))
++
++
+ def load_layouts(out_dir):
+     with open(os.path.join(out_dir, "layouts.csv")) as f:
+         return list(csv.DictReader(f))
+@@ -231,7 +279,7 @@
+     def run(job):
+         layout, a, s = job
+         start = time.time()
+-        info = build_layout_info(facilities, flow, str_to_genes(layout["genes"]))
++        info = layout_info_of(layout, facilities, flow, meta)
+         res = None
+         if info is not None:
+             res = evaluators[a].evaluate(info, f"{layout['layout_id']}_a{a}_s{s}",
+--- a/train/train_stage2_multiN.py
++++ b/train/train_stage2_multiN.py
+@@ -51,7 +51,7 @@
+ def load_data(args):
+     """x (layouts + Stage 1 heatmaps + conflict), N, label, group id per (layout, N)."""
+     import tensorflow as tf
+-    from bench.build_benchmark import build_layout_info, str_to_genes
++    from bench.build_benchmark import layout_info_of
+     import src.facility as facility
+     from src.surrogate import SurrogateEvaluator, layout_info_to_model_input
+ 
+@@ -60,6 +60,8 @@
+     inputs, index, ns, labels, groups = [], {}, [], [], []
+     rows = []
+     for d in args.data:
++        with open(os.path.join(d, "meta.json")) as f:
++            meta = json.load(f)
+         sums = {}
+         with open(os.path.join(d, "results.csv")) as f:
+             for r in csv.DictReader(f):
+@@ -75,7 +77,7 @@
+                         continue
+                     key = (d, r["layout_id"])
+                     if key not in index:
+-                        info = build_layout_info(facilities, flow, str_to_genes(r["genes"]))
++                        info = layout_info_of(r, facilities, flow, meta)
+                         index[key] = len(inputs)
+                         inputs.append(layout_info_to_model_input(info))
+                     t, c = sums[(r["layout_id"], n)]
+@@ -179,22 +181,32 @@
+     return out / len(transforms)
+ 
+ 
+-def per_n_metrics(y, p, ns):
++def held_set(group):
++    """Validation set of a held-out layout: D = original training distribution
++    (bench/data/trainset), GA = GA region (bench/data/ga_train)."""
++    return "D" if group.startswith("D") else "GA"
++
++
++def per_n_metrics(y, p, ns, sets):
++    """{"<set>@N<n>": metrics} for every validation set and number of agents."""
+     out = {}
+-    for n in sorted(set(ns.tolist())):
+-        m = ns == n
+-        if m.sum() > 2:
+-            out[int(n)] = val_metrics(y[m], p[m])
++    for st in sorted(set(sets.tolist())):
++        for n in sorted(set(ns.tolist())):
++            m = (ns == n) & (sets == st)
++            if m.sum() > 2:
++                out[f"{st}@N{int(n)}"] = val_metrics(y[m], p[m])
+     return out
+ 
+ 
+ def main():
+     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+     parser.add_argument("--name", required=True)
+-    parser.add_argument("--data", nargs="+", default=[os.path.join(PROJECT_ROOT, "bench/data/ga_train")])
++    parser.add_argument("--data", nargs="+", default=[os.path.join(PROJECT_ROOT, "bench/data/ga_train")],
++                        help="Benchmark-format dirs; bench/data/trainset holds the CNN training layouts")
+     parser.add_argument("--agents", type=int, nargs="+", default=[10, 30, 50])
+     parser.add_argument("--target_step", type=int, default=1000)
+-    parser.add_argument("--holdout", default=r"gadata_s(19|20)$", help="Regex on group_id kept for validation")
++    parser.add_argument("--holdout", default=r"gadata_s(19|20)$|^D_val$",
++                        help="Regex on group_id kept for validation (D_val = the notebook's validation split)")
+     parser.add_argument("--heatmap_model", default=os.path.join(PROJECT_ROOT, "model/filtered_heatmap_predictor.keras"))
+     parser.add_argument("--init_from_model", default=os.path.join(PROJECT_ROOT, "model/s5_huber_ft_throughput_predictor.keras"),
+                         help="Single-N Stage 2 whose CNN and dense weights start the model ('' = from scratch)")
+@@ -217,6 +229,7 @@
+     x, row, ns, y, groups = load_data(args)
+     hold = np.array([re.search(args.holdout, g) is not None for g in groups]) if args.holdout else np.zeros(len(y), bool)
+     tr, va = np.where(~hold)[0], np.where(hold)[0]
++    sets = np.array([held_set(g) for g in groups])
+     agents = sorted(set(ns[tr].tolist()))
+     means = [float(y[tr][ns[tr] == n].mean()) for n in agents]
+     stds = [float(y[tr][ns[tr] == n].std()) + 1e-8 for n in agents]
+@@ -283,7 +296,7 @@
+         for _ in range(steps):
+             (xb, nb), yb = next(it)
+             losses.append(float(train_step(xb, nb, yb)))
+-        m = per_n_metrics(y[va], predict_tta(model, x[row[va]], ns[va], tta=False), ns[va]) if len(va) else {}
++        m = per_n_metrics(y[va], predict_tta(model, x[row[va]], ns[va], tta=False), ns[va], sets[va]) if len(va) else {}
+         score = float(np.mean([v["kendall_tau"] for v in m.values()])) if m else -float(np.mean(losses))
+         history.append({"epoch": epoch + 1, "loss": float(np.mean(losses)),
+                         **{f"tau_{n}": v["kendall_tau"] for n, v in m.items()},
+@@ -293,12 +306,12 @@
+             best.update(score=score, epoch=epoch + 1)
+             model.save_weights(best_path)
+         print(f"epoch {epoch + 1}/{args.epochs} loss={np.mean(losses):.4f}  holdout " +
+-              " ".join(f"N{n}: tau={v['kendall_tau']:.3f} top25={v['pair_acc_top25']:.3f} mae={v['mae']:.3f}"
++              " ".join(f"{n}: tau={v['kendall_tau']:.3f} top25={v['pair_acc_top25']:.3f} mae={v['mae']:.3f}"
+                        for n, v in m.items()) + f"  (best mean tau {best['score']:.4f} @ {best['epoch']})", flush=True)
+     model.load_weights(best_path)
+     train_seconds = time.time() - start
+ 
+-    final = per_n_metrics(y[va], predict_tta(model, x[row[va]], ns[va], tta=True), ns[va]) if len(va) else {}
++    final = per_n_metrics(y[va], predict_tta(model, x[row[va]], ns[va], tta=True), ns[va], sets[va]) if len(va) else {}
+     model_path = os.path.join(PROJECT_ROOT, "model", f"{args.name}_throughput_predictor.keras")
+     model.save(model_path)
+     meta = {
+@@ -324,7 +337,7 @@
+         json.dump(history, f, indent=2)
+     print(f"\nSaved {model_path} (best epoch {best['epoch']}, {train_seconds:.0f}s)")
+     for n, v in final.items():
+-        print(f"holdout N={n} (TTA): " + ", ".join(f"{k}={val:.4f}" for k, val in v.items() if isinstance(val, float)))
++        print(f"holdout {n} (TTA): " + ", ".join(f"{k}={val:.4f}" for k, val in v.items() if isinstance(val, float)))
+ 
+ 
+ if __name__ == "__main__":
+--- /dev/null
++++ b/train/run_multiN2.sh
+@@ -0,0 +1,18 @@
++#!/bin/bash
++# Multi-N Stage 2 with more data: the CNN training layouts (bench/data/trainset,
++# 10,013 layouts, RHCR on their original .grid files) + GA region (bench/data/ga_train),
++# both at N = 10, 30, 50, 1000 steps, RHCR seed 1. Validation: the notebook's split
++# (D_val) and GA runs 19-20.
++#   mN2_cond          init from s5_huber_ft (like the pilot mN_cond)
++#   mN2_cond_scratch  from scratch, 60 epochs
++#   mN2_only30        30 agents only (same data), to see what N=10/50 cost at N=30
++cd "$(dirname "$0")/.."
++P=/home/suzlab/miniconda3/bin/python
++D="--data bench/data/ga_train bench/data/trainset"
++run() { name=$1; shift; $P train/train_stage2_multiN.py --name "$name" $D "$@" > "train/runs/$name.log" 2>&1 && echo "done $name $(date +%T)" || echo "FAILED $name $(date +%T)"; }
++mkdir -p train/runs
++run mN2_cond         --agents 10 30 50 --epochs 40 &
++run mN2_cond_scratch --agents 10 30 50 --epochs 60 --lr 1e-3 --warmup_epochs 3 --init_from_model "" &
++run mN2_only30       --agents 30 --epochs 40 &
++wait
++echo "=== multiN2 training done $(date +%T) ==="

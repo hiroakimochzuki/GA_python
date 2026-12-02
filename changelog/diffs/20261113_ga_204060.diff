@@ -1,0 +1,451 @@
+--- orig/bench/run_multiN_ga.sh
++++ bench/run_multiN_ga.sh
+@@ -6,15 +6,18 @@
+ # Usage: bash bench/run_multiN_ga.sh [MODEL_NAME [TAG [HEATMAP_NAME]]]  (default: mN_cond, mN, filtered)
+ #   e.g. bash bench/run_multiN_ga.sh mN2_cond mN2  -> result_multiN/mN2_a{N}_s*
+ #   HEATMAP_NAME: Stage 1 model/<name>_heatmap_predictor.keras (e.g. s1N, which takes N)
++#   AGENTS (env): fleet sizes to optimise for (default "10 30 50"; 2026-11-13: "20 40 60"
++#   = inside / outside the trained 10-50 range)
+ cd "$(dirname "$0")/.."
+ P=/home/suzlab/miniconda3/bin/python
+ OUT=result_multiN
+ MODEL=${1:-mN_cond}
+ TAG=${2:-mN}
+ HEATMAP=${3:-filtered}
++AGENTS=${AGENTS:-"10 30 50"}
+ COMMON="--pop_size 100 --generations 500 --disable_cache --use_surrogate --solver PBS --metric throughput --throughput_model model/${MODEL}_throughput_predictor.keras --heatmap_model model/${HEATMAP}_heatmap_predictor.keras"
+ mkdir -p $OUT
+-for n in 10 30 50; do
++for n in $AGENTS; do
+   for s in 1 2 3 4 5; do
+     CUDA_VISIBLE_DEVICES="" $P run_ga.py $COMMON --num_agents $n --seed $s --output_dir $OUT/${TAG}_a${n}_s$s > $OUT/${TAG}_a${n}_s$s.log 2>&1 &
+   done
+--- orig/bench/analyze_step4.py
++++ bench/analyze_step4.py
+@@ -77,6 +77,15 @@
+     "mNfes0_10": "result_multiN/mNfes0_a10_s*",
+     "mNfes0_30": "result_multiN/mNfes0_a30_s*",
+     "mNfes0_50": "result_multiN/mNfes0_a50_s*",
++    # Same GA at fleet sizes the models were not trained on (2026-11-13,
++    # AGENTS="20 40 60" bench/run_multiN_ga.sh): 20/40 inside, 60 outside the 10-50 range;
++    # mNfesS = Stage 2 with the sigmoid output (mNf_etaS_s1N)
++    "mNfes_20": "result_multiN/mNfes_a20_s*",
++    "mNfes_40": "result_multiN/mNfes_a40_s*",
++    "mNfes_60": "result_multiN/mNfes_a60_s*",
++    "mNfesS_20": "result_multiN/mNfesS_a20_s*",
++    "mNfesS_40": "result_multiN/mNfesS_a40_s*",
++    "mNfesS_60": "result_multiN/mNfesS_a60_s*",
+     # Multi-N objective (option 2, bench/run_multiN_mix_ga.sh): mN2_film scored at
+     # 10/30/50 agents, mean or worst case of pred_N / ref_N
+     "mix_mean": "result_multiN/mix_mean_s*",
+@@ -98,6 +107,11 @@
+     "RHCR_10": "result_rhcr_ga/rhcr_a10_s*",
+     # Same at 50 agents, GA seed 1 only, 25 workers (bash bench/run_rhcr_ga.sh 50 25 1, 2026-11-09)
+     "RHCR_50": "result_rhcr_ga/rhcr_a50_s*",
++    # Same at 20 (GA seeds 1-3, 3 workers each), 40 and 60 agents (GA seed 1, 8 / 9 workers),
++    # stopped at 2026-11-14 10:00 (24 h budget): compare with mNfes_20/40/60 (2026-11-13)
++    "RHCR_20": "result_rhcr_ga/rhcr_a20_s*",
++    "RHCR_40": "result_rhcr_ga/rhcr_a40_s*",
++    "RHCR_60": "result_rhcr_ga/rhcr_a60_s*",
+ }
+ CHECKPOINTS = [10, 25, 50, 100, 200, 300, 400, 499]
+ 
+--- orig/src/ga.py
++++ src/ga.py
+@@ -44,7 +44,7 @@
+                  dump_population_every=0, dump_top=20,
+                  objective_agents=None, objective_refs=None, objective_agg="mean",
+                  direction_rule=None, direction_genes=False, pm_dir=0.1, dir_search=None,
+-                 online_update=None):
++                 online_update=None, resume=False):
+         
+         self.seed = seed
+         if seed is not None and seed >= 0:
+@@ -96,6 +96,11 @@
+         self.target_step = self.current_target_step  # For backward compatibility
+         self.cache_file = cache_file
+         self.output_dir = os.path.abspath(output_dir)
++        # Restart an interrupted run (2026-11-13): the GA's only randomness is the
++        # global RNG (seeded) used by the GA operators, and RHCR results come from the
++        # fitness cache, so replaying from generation 0 with the same seed and cache
++        # reproduces the finished generations without running RHCR; see run()
++        self.resume = resume
+         self.solver = solver
+         self.enable_timeout = enable_timeout
+         self.timeout_seconds = timeout_seconds
+@@ -216,6 +221,34 @@
+                                          target_step=self.surrogate_step, seed=seed if seed is not None else 0,
+                                          **online_update)
+ 
++    def _load_previous_log(self, log_path):
++        """{generation: (time_seconds, best_genes)} and the last time of an interrupted
++        run. The log is kept as evolution_log.prev.csv (the longer one, if resumed twice)."""
++        prev_path = log_path.replace(".csv", ".prev.csv")
++
++        def read(path):
++            if not os.path.exists(path):
++                return {}
++            rows = {}
++            with open(path) as f:
++                header = f.readline().strip().split(",")
++                t_col = header.index("time_seconds")
++                for line in f:
++                    parts = line.strip().split(",")
++                    if len(parts) == len(header):
++                        rows[int(parts[0])] = (float(parts[t_col]), list(map(int, parts[-1].split())))
++            return rows
++
++        cur, prev = read(log_path), read(prev_path)
++        if len(cur) >= len(prev) and cur:
++            os.replace(log_path, prev_path)
++            prev = cur
++        if not prev:
++            print("*** Resume: no previous evolution_log.csv, starting from scratch ***")
++            return {}, 0.0
++        print(f"*** Resume: replaying {len(prev)} generations of {prev_path} from the cache ***")
++        return prev, max(t for t, _ in prev.values())
++
+     def save_cache(self):
+         if self.disable_cache or not self.cache_file:
+             return
+@@ -226,8 +259,11 @@
+                 solver_name, step_val, context = k[0], k[1], k[2]
+                 genes_str = ",".join(map(str, k[3:]))
+                 serializable_cache[f"{solver_name}:{step_val}:{context}:{genes_str}"] = v
+-            with open(self.cache_file, 'w') as f:
++            # write then rename, so a run killed while saving keeps the old file
++            tmp_path = self.cache_file + ".tmp"
++            with open(tmp_path, 'w') as f:
+                 json.dump(serializable_cache, f, indent=2)
++            os.replace(tmp_path, self.cache_file)
+         except Exception as e:
+             print(f"Failed to save cache: {e}")
+ 
+@@ -630,6 +666,9 @@
+         population = self.generate_initial_population()
+         
+         log_path = os.path.join(self.output_dir, "evolution_log.csv")
++        # --resume: rows of the interrupted run, replayed generation by generation
++        prev_rows, prev_time = self._load_previous_log(log_path) if self.resume else ({}, 0.0)
++        replay_end = None
+         with open(log_path, 'w') as f:
+             if self.solver == "ASTAR":
+                 f.write("generation,best_fitness,avg_fitness,cache_hits,time_seconds,pbs_tasks,best_genes\n")
+@@ -646,7 +685,8 @@
+         
+         stagnation_counter = 0
+         prev_gen_best_fitness = float('inf')
+-        
++        prev_time_seen = 0.0
++
+         for gen in range(self.generations):
+             gen_start_time = time.time()
+             
+@@ -694,6 +734,22 @@
+                 
+             # Exclude pbs re-evaluation time from elapsed
+             elapsed = time.time() - start_time - pbs_reeval_total_time
++            prev_row = prev_rows.get(gen)
++            if prev_row is not None:
++                if prev_row[1] != list(best_genes):
++                    print(f"*** Resume: generation {gen} differs from the interrupted run; "
++                          f"continuing from here without replay ***")
++                    prev_rows = {}
++                    prev_row = None
++                    prev_time = max(prev_time_seen, 0.0)
++            if prev_row is not None:
++                elapsed = prev_row[0]  # keep the interrupted run's clock
++                prev_time_seen = elapsed
++            elif self.resume:
++                if replay_end is None:
++                    replay_end = time.time()
++                    print(f"*** Resume: replayed {gen} generations from the cache; continuing ***")
++                elapsed = prev_time + (time.time() - replay_end)
+             
+             # When solver is ASTAR, re-evaluate the best layout with pbs to record actual task count
+             # Skip if best genes are unchanged from the previous generation
+--- orig/run_ga.py
++++ run_ga.py
+@@ -118,6 +118,9 @@
+                              "'top_k=10,rounds=3,proposals=16' (add ',init=model,proposal_model=PATH' to start "
+                              "from a proposal model instead of --direction_rule)")
+     # Online update of the surrogate (src/online_update.py); off unless --online_update_every > 0
++    parser.add_argument("--resume", action="store_true",
++                        help="Continue an interrupted run in --output_dir: replay its generations from the fitness "
++                             "cache (same --seed and --cache_file; RHCR fitness only, not --disable_cache), then go on")
+     parser.add_argument("--online_update_every", type=int, default=0,
+                         help="Every N generations, label individuals with RHCR and fine-tune Stage 2 (0 = off)")
+     parser.add_argument("--online_update_top", type=int, default=8, help="Best predicted individuals labelled per update")
+@@ -247,6 +250,7 @@
+         direction_genes=args.direction_genes,
+         pm_dir=args.pm_dir,
+         dir_search=parse_dir_search(args.dir_search),
++        resume=args.resume,
+         online_update=dict(every=args.online_update_every, top=args.online_update_top, rand=args.online_update_random,
+                            seeds=args.online_update_seeds, workers=args.online_update_workers,
+                            steps=args.online_update_steps, lr=args.online_update_lr, l2sp=args.online_update_l2sp,
+--- orig/bench/run_rhcr_ga.sh
++++ bench/run_rhcr_ga.sh
+@@ -5,16 +5,19 @@
+ # runs result/out_pbs100_a30_seed*. The fitness cache is per run (the shared
+ # fitness_cache.json key has no agent count).
+ # Usage: bash bench/run_rhcr_ga.sh N_AGENTS [WORKERS_PER_RUN [SEEDS...]]
++#   RESUME=1 bash bench/run_rhcr_ga.sh ...   continue interrupted runs (run_ga.py --resume:
++#   generations are replayed from fitness_cache.json, then the GA goes on; 2026-11-13)
+ cd "$(dirname "$0")/.."
+ P=/home/suzlab/miniconda3/bin/python
+ OUT=result_rhcr_ga
+ N=$1; W=${2:-5}; shift 2; SEEDS=${@:-1 2 3 4 5}
++EXTRA=""; [ -n "$RESUME" ] && EXTRA="--resume"
+ mkdir -p $OUT
+ for s in $SEEDS; do
+   d=$OUT/rhcr_a${N}_s$s
+   mkdir -p $d
+   CUDA_VISIBLE_DEVICES="" $P run_ga.py --pop_size 100 --generations 500 --solver PBS --metric throughput \
+-    --num_agents $N --seed $s --num_workers $W --cache_file $d/fitness_cache.json --output_dir $d > $d.log 2>&1 &
++    --num_agents $N --seed $s --num_workers $W --cache_file $d/fitness_cache.json --output_dir $d $EXTRA >> $d.log 2>&1 &
+ done
+ wait
+ echo "=== RHCR GA a$N done $(date +%T) ==="
+--- /dev/null
++++ bench/analyze_204060.py
+@@ -0,0 +1,159 @@
++"""GA at fleet sizes the surrogates were not trained on (20 / 40 inside, 60 outside 10-50):
++surrogate GA (mNfes, mNfesS = sigmoid output) vs GA with RHCR itself as the fitness.
++
++Inputs
++  result_multiN/{mNfes,mNfesS}_a{N}_s1-5   surrogate GA runs (AGENTS="20 40 60" bench/run_multiN_ga.sh)
++  result_rhcr_ga/rhcr_a{N}_s*              RHCR GA (20: seeds 1-3; 40, 60: seed 1; stopped 2026-11-14 10:00)
++  bench/data/step4n/a{N}/results.csv       RHCR truth (seeds 1-5) of the surrogate GA checkpoint bests
++                                           and of the neighbouring-N mNfes finals
++  bench/data/step4n/a{N}_rhcr/results.csv  same for the RHCR GA checkpoint bests
++
++Outputs (bench/data/step4n/)
++  summary_204060.csv  per N, variant, generation: true mean over GA seeds (failed run = 0),
++                      GA fitness (prediction or 1-seed RHCR), truth on RHCR seed 1 and on seeds 2-5,
++                      elapsed hours
++  final_204060.csv    per N: final generation, the RHCR GA's last generation for every variant,
++                      and the neighbouring-N mNfes finals
++  ga_204060.png       truth (solid) and GA fitness (dashed) vs elapsed time (log) and vs generation
++
++Usage: python bench/analyze_204060.py
++"""
++
++import glob
++import os
++import re
++
++import numpy as np
++import pandas as pd
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++OUT = os.path.join(ROOT, "bench/data/step4n")
++NS = (20, 40, 60)
++NEIGHBORS = {20: (10, 30), 40: (30, 50), 60: (50,)}
++VARIANTS = {  # name -> (run dir pattern, label, color)
++    "mNfes": ("result_multiN/mNfes_a{N}_s*", "予測（提案）", "#eb6834"),
++    "mNfesS": ("result_multiN/mNfesS_a{N}_s*", "予測（シグモイド出力）", "#7a4fc9"),
++    "RHCR": ("result_rhcr_ga/rhcr_a{N}_s*", "RHCR を評価に使う GA", "#2a78d6"),
++}
++
++
++def truth(n):
++    """layout_id x rhcr_seed throughput at n agents; a failed run counts as 0"""
++    frames = []
++    for d in (f"a{n}", f"a{n}_rhcr"):
++        p = os.path.join(OUT, d, "results.csv")
++        if os.path.exists(p):
++            frames.append(pd.read_csv(p, dtype={"layout_id": str}))
++    r = pd.concat(frames)
++    r = r[(r.num_agents == n) & (r.solver == "PBS") & (r.target_step == 1000)].copy()
++    r.loc[r.status != "ok", "throughput"] = 0.0
++    return r.pivot_table(index="layout_id", columns="rhcr_seed", values="throughput", aggfunc="mean")
++
++
++def runs(variant, n):
++    out = {}
++    for d in sorted(glob.glob(os.path.join(ROOT, VARIANTS[variant][0].format(N=n)))):
++        log = os.path.join(d, "evolution_log.csv")
++        if os.path.isdir(d) and os.path.exists(log):
++            out[int(re.search(r"_s(\d+)$", d).group(1))] = pd.read_csv(log)
++    return out
++
++
++def main():
++    rows, finals = [], []
++    for n in NS:
++        t = truth(n)
++        for v in VARIANTS:
++            rs = runs(v, n)
++            if not rs:
++                continue
++            gens = sorted(set.intersection(*[set(df.generation) for df in rs.values()]))
++            for g in gens:
++                ids = [f"{v}_{n}_s{s}_g{g}" for s in rs]
++                if not all(i in t.index for i in ids):
++                    continue
++                sub = t.loc[ids]
++                rows.append({"N": n, "variant": v, "generation": g, "n_ga_seeds": len(rs),
++                             "true": sub.mean(axis=1).mean(), "true_min": sub.mean(axis=1).min(),
++                             "true_seed1": sub[1].mean(), "true_seeds2_5": sub[[2, 3, 4, 5]].mean(axis=1).mean(),
++                             "fitness": float(np.mean([-df.loc[df.generation == g, "best_fitness"].iloc[0]
++                                                       for df in rs.values()])),
++                             "hours": float(np.mean([df.loc[df.generation == g, "time_seconds"].iloc[0]
++                                                     for df in rs.values()])) / 3600})
++        for nb in NEIGHBORS[n]:
++            ids = [i for i in t.index if i.startswith(f"mNfes_{nb}_") and i.endswith("_g499")]
++            if ids:
++                sub = t.loc[ids]
++                finals.append({"N": n, "variant": f"mNfes_{nb} final", "generation": 499, "n_ga_seeds": len(ids),
++                               "true": sub.mean(axis=1).mean(), "true_min": sub.mean(axis=1).min()})
++    table = pd.DataFrame(rows)
++    table.to_csv(os.path.join(OUT, "summary_204060.csv"), index=False)
++    for n in NS:
++        tn = table[table.N == n]
++        rh = tn[tn.variant == "RHCR"]
++        last_rhcr = int(rh.generation.max()) if not rh.empty else None
++        for v in VARIANTS:
++            tv = tn[tn.variant == v]
++            if tv.empty:
++                continue
++            picks = [("final", int(tv.generation.max()))]
++            if last_rhcr is not None and v != "RHCR":
++                # same generation as the RHCR GA's last evaluated one (or the closest below)
++                below = tv[tv.generation <= last_rhcr]
++                if not below.empty:
++                    picks.append(("at RHCR last gen", int(below.generation.max())))
++            for label, g in picks:
++                r = tv[tv.generation == g].iloc[0].to_dict()
++                r["variant"] = f"{v} {label}"
++                finals.append(r)
++    final = pd.DataFrame(finals).sort_values(["N", "variant"])
++    final.to_csv(os.path.join(OUT, "final_204060.csv"), index=False)
++    with pd.option_context("display.width", 220, "display.float_format", "{:.3f}".format):
++        print(table.to_string(index=False))
++        print()
++        print(final.to_string(index=False))
++    plot(table)
++
++
++def plot(table):
++    import matplotlib
++    matplotlib.use("Agg")
++    import matplotlib.pyplot as plt
++    plt.rcParams["font.family"] = "Noto Sans CJK JP"
++    INK, INK2, GRID, AXIS, SURFACE = "#0b0b0b", "#52514e", "#e1e0d9", "#c3c2b7", "#fcfcfb"
++    plt.rcParams["figure.facecolor"] = SURFACE
++    fig, axes = plt.subplots(2, len(NS), figsize=(5 * len(NS), 8.4))
++    for j, n in enumerate(NS):
++        for i, x in enumerate(("hours", "generation")):
++            ax = axes[i, j]
++            ax.set_facecolor(SURFACE)
++            ax.grid(color=GRID, lw=0.8)
++            ax.set_axisbelow(True)
++            for s in ("top", "right"):
++                ax.spines[s].set_visible(False)
++            for s in ("left", "bottom"):
++                ax.spines[s].set_color(AXIS)
++            ax.tick_params(colors=INK2, labelsize=8.5)
++            for v, (_, label, color) in VARIANTS.items():
++                tv = table[(table.N == n) & (table.variant == v)].sort_values("generation")
++                if tv.empty:
++                    continue
++                ax.plot(tv[x], tv.true, color=color, lw=2, marker="o", ms=5, markeredgecolor=SURFACE,
++                        label=f"{label}（{int(tv.n_ga_seeds.iloc[0])}本）")
++                ax.plot(tv[x], tv.fitness, color=color, lw=1, ls="--", alpha=0.7)
++            if x == "hours":
++                ax.set_xscale("log")
++                ax.set_xlabel("経過時間 [h]（対数）", color=INK2, fontsize=9)
++                ax.set_title(f"{n}台{'（外挿）' if n > 50 else '（内挿）'}", loc="left", fontsize=11, color=INK)
++            else:
++                ax.set_xlabel("世代", color=INK2, fontsize=9)
++            if j == 0:
++                ax.set_ylabel("真値（実線）／ GA の評価値（破線）", color=INK2, fontsize=9)
++            ax.legend(fontsize=7.5, frameon=False, labelcolor=INK2, loc="lower right")
++    fig.tight_layout()
++    fig.savefig(os.path.join(OUT, "ga_204060.png"), dpi=150)
++    print(f"Saved: {OUT}/summary_204060.csv, final_204060.csv, ga_204060.png")
++
++
++if __name__ == "__main__":
++    main()
+--- /dev/null
++++ bench/stop_eval_poweroff_204060.sh
+@@ -0,0 +1,61 @@
++#!/bin/bash
++# 2026-11-13: user's 24 h budget for the 20/40/60-agent comparison.
++# 1. At the deadline, stop the RHCR GAs result_rhcr_ga/rhcr_a{20,40,60}_s* safely: they were started
++#    before the atomic cache save, so each is frozen (SIGSTOP) at a moment its fitness_cache.json
++#    is valid JSON, then killed with its RHCR children. Resume later with
++#    RESUME=1 bash bench/run_rhcr_ga.sh 20 3 1 2 3 ; RESUME=1 bash bench/run_rhcr_ga.sh 40 8 1 ; RESUME=1 bash bench/run_rhcr_ga.sh 60 9 1
++# 2. Evaluate the checkpoint bests (bench/data/step4n/a{N}_rhcr), 3. bench/analyze_204060.py,
++# 4. power off (systemctl poweroff; skipped when NO_POWEROFF is set).
++# Usage: nohup bash bench/stop_eval_poweroff_204060.sh "2026-11-14 10:00" > bench/data/step4n/pipeline.log 2>&1 &
++cd "$(dirname "$0")/.."
++P=/home/suzlab/miniconda3/bin/python
++DEADLINE=$(date -d "${1:-2026-11-14 10:00}" +%s)
++PAT="output_dir result_rhcr_ga/rhcr_a(20|40|60)_s"
++echo "start $(date '+%F %T'), deadline $(date -d @$DEADLINE '+%F %T')"
++while [ $(date +%s) -lt $DEADLINE ] && pgrep -f "$PAT" >/dev/null; do sleep 60; done
++echo "stopping $(date '+%F %T')"
++
++descendants() { local c; for c in $(pgrep -P $1); do echo $c; descendants $c; done; }
++for pid in $(pgrep -f "^/home/suzlab/miniconda3/bin/python run_ga.py .*$PAT"); do
++  d=$(tr '\0' ' ' < /proc/$pid/cmdline | grep -o "output_dir [^ ]*" | cut -d' ' -f2)
++  for try in $(seq 1 30); do
++    kill -STOP $pid
++    if $P -c "import json,sys; json.load(open(sys.argv[1]))" $d/fitness_cache.json 2>/dev/null; then break; fi
++    echo "  $d: cache being written, retry $try"; kill -CONT $pid; sleep 2
++  done
++  kids=$(descendants $pid)
++  kill -KILL $pid $kids 2>/dev/null
++  echo "  stopped $d (pid $pid), last gen $(tail -n 1 $d/evolution_log.csv | cut -d, -f1), cache $(stat -c %s $d/fitness_cache.json) bytes"
++done
++sleep 5
++
++for N in 20 40 60; do
++  D=bench/data/step4n/a${N}_rhcr
++  CUDA_VISIBLE_DEVICES="" $P bench/analyze_step4.py layouts --out_dir $D --variants RHCR_$N \
++    --checkpoints 10 25 50 75 100 125 150 200 250 300 400 499 2>&1 | grep -v -iE "tensorflow|protobuf"
++  $P - $D $N <<'PY'
++import sys, glob, pandas as pd
++d, n = sys.argv[1], sys.argv[2]
++l = pd.read_csv(f"{d}/layouts.csv", dtype=str); rows = []
++# the RHCR GAs stop at different generations: add the last generation every seed reached
++logs = {f.split("_s")[-1].split("/")[0]: pd.read_csv(f) for f in sorted(glob.glob(f"result_rhcr_ga/rhcr_a{n}_s*/evolution_log.csv"))}
++last = min(int(e.generation.max()) for e in logs.values())
++for s, e in logs.items():
++    for g in sorted({last, int(e.generation.max())}):
++        lid = f"RHCR_{n}_s{s}_g{g}"
++        if lid not in set(l.layout_id):
++            rows.append({"layout_id": lid, "source": f"RHCR_{n}", "group_id": f"S4:RHCR_{n}", "parent_id": "",
++                         "origin": f"RHCR_{n}_s{s}/gen{g}", "genes": e.loc[e.generation == g, "best_genes"].iloc[0].strip()})
++pd.concat([l, pd.DataFrame(rows)]).to_csv(f"{d}/layouts.csv", index=False)
++print(d, len(l) + len(rows), "layouts, last common generation", last)
++PY
++  CUDA_VISIBLE_DEVICES="" timeout 3h $P bench/build_benchmark.py evaluate --out_dir $D --agents $N --workers 26 > $D/evaluate.log 2>&1
++  tail -n 1 $D/evaluate.log
++done
++
++$P bench/analyze_204060.py > bench/data/step4n/analyze_204060.log 2>&1
++tail -n 2 bench/data/step4n/analyze_204060.log
++echo "done $(date '+%F %T')"
++if [ -z "$NO_POWEROFF" ]; then
++  echo "power off"; sync; systemctl poweroff
++fi
+--- /dev/null
++++ bench/rebalance_rhcr60.sh
+@@ -0,0 +1,13 @@
++#!/bin/bash
++# 2026-11-16: when the resumed 40-agent RHCR GA finishes, restart the 60-agent one with all
++# 26 workers (run_ga.py --resume replays from the cache; the worker count does not change the run).
++cd "$(dirname "$0")/.."
++P40="output_dir result_rhcr_ga/rhcr_a40_s1"; P60="^/home/suzlab/miniconda3/bin/python run_ga.py .*output_dir result_rhcr_ga/rhcr_a60_s1"
++while pgrep -f "$P40" >/dev/null; do sleep 60; done
++echo "a40 done $(date '+%F %T'): $(tail -n 1 result_rhcr_ga/rhcr_a40_s1/evolution_log.csv | cut -d, -f1,2,5)"
++pid=$(pgrep -f "$P60") || { echo "a60 not running"; exit 0; }
++descendants() { local c; for c in $(pgrep -P $1); do echo $c; descendants $c; done; }
++kids=$(descendants $pid); kill -KILL $pid $kids 2>/dev/null; sleep 5
++echo "a60 stopped at gen $(tail -n 1 result_rhcr_ga/rhcr_a60_s1/evolution_log.csv | cut -d, -f1); restarting with 26 workers"
++RESUME=1 bash bench/run_rhcr_ga.sh 60 26 1
++echo "a60 done $(date '+%F %T')"

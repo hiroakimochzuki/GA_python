@@ -1,0 +1,12 @@
+--- changelog/orig_20261201/run_astar_load.sh	2026-12-01 10:29:50.366740966 +0900
++++ bench/run_astar_load.sh	2026-12-01 10:29:54.853766579 +0900
+@@ -48,7 +48,8 @@
+   touch $FT/stop; wait
+ }
+ roundB() { for c in 2 3 4 5 6 7 8 9 10 11 12 13; do job B $1 $c & done; wait; }
+-roundD() { for c in 2 3 4 5 6 7; do job D 1 $c & done; wait; }
++roundD() {  # wait only for the 6 jobs: a bare `wait` would also wait for the fillers (deadlock, 11/30)
++  local pids=""; for c in 2 3 4 5 6 7; do job D 1 $c & pids="$pids $!"; done; wait $pids; }
+ 
+ echo "A $(date '+%F %T')"; for r in 1 2 3; do job A $r 2; done
+ echo "B $(date '+%F %T')"; for r in 1 2; do roundB $r; done

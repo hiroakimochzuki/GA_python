@@ -1,0 +1,948 @@
+--- a/src/surrogate.py
++++ b/src/surrogate.py
+@@ -247,6 +247,15 @@
+         self.tta = False
+         self.agents_input = False
+         self.target = "throughput"
++        # Stage 1 that takes the number of agents (train/train_stage1_multiN.py):
++        # its heatmaps are predicted at the N being scored
++        self.heatmap_agents_input = False
++        heatmap_meta_path = os.path.splitext(self.heatmap_model_path)[0] + ".json"
++        if os.path.isfile(heatmap_meta_path):
++            with open(heatmap_meta_path) as f:
++                self.heatmap_agents_input = bool(json.load(f).get("agents_input", False))
++        if self.heatmap_agents_input and not (self.num_agents or self.objective_agents):
++            raise ValueError(f"{self.heatmap_model_path} takes the number of agents; pass num_agents.")
+         meta_path = os.path.splitext(self.throughput_model_path)[0] + ".json"
+         if not os.path.isfile(meta_path):
+             return
+@@ -360,17 +369,26 @@
+         like layout_info cells. Used by the heatmap-guided mutation."""
+         self._load_models()
+         if not layout_infos:
+-            return np.zeros((0,) + tuple(self._heatmap_model.input_shape[1:3]))
++            return np.zeros((0,) + tuple(self._heatmap_model.inputs[0].shape[1:3]))
+         import tensorflow as tf
+         layouts = np.stack([layout_info_to_model_input(li) for li in layout_infos])
+         maps = []
+         for start in range(0, len(layouts), self.batch_size):
+             with tf.device("/CPU:0"):
+-                path_heatmap, stay_heatmap = self._heatmap_model(
+-                    [layouts[start:start + self.batch_size]], training=False)
++                path_heatmap, stay_heatmap = self._heatmaps(
++                    layouts[start:start + self.batch_size], self.num_agents or (self.objective_agents or [None])[0])
+             maps.append(_conflict_map(path_heatmap.numpy(), stay_heatmap.numpy())[..., 0])
+         return np.concatenate(maps)
+ 
++    def _heatmaps(self, layout, n):
++        """Stage 1 (path, stay) tensors of a layout batch, at n agents (a number,
++        or one per layout) when the heatmap model takes the number of agents."""
++        inputs = [layout]
++        if self.heatmap_agents_input:
++            n = np.asarray(n, dtype=np.float32).reshape(-1, 1)
++            inputs.append(np.ascontiguousarray(np.broadcast_to(n, (len(layout), 1))))
++        return self._heatmap_model(inputs, training=False)
++
+     def evaluate(self, layout_info, individual_id=None, target_step=None,
+                  save_paths_dir=None, solver_override=None):
+         del individual_id, target_step, save_paths_dir, solver_override
+@@ -388,7 +406,7 @@
+         self._load_models()
+ 
+         layouts = np.stack([layout_info_to_model_input(li) for li in layout_infos])
+-        expected_shape = self._heatmap_model.input_shape[1:]
++        expected_shape = self._heatmap_model.inputs[0].shape[1:]
+         if tuple(layouts.shape[1:]) != tuple(expected_shape):
+             raise ValueError(
+                 f"Surrogate input shape mismatch: layout is {layouts.shape[1:]}, "
+@@ -399,14 +417,18 @@
+         predictions = []
+         for start in range(0, len(layouts), self.batch_size):
+             layout = layouts[start:start + self.batch_size]
+-            with tf.device("/CPU:0"):
+-                path_heatmap, stay_heatmap = self._heatmap_model([layout], training=False)
+-            path_heatmap = path_heatmap.numpy()
+-            stay_heatmap = stay_heatmap.numpy()
+-            combined = np.concatenate(
+-                [layout, path_heatmap, stay_heatmap,
+-                 _conflict_map(path_heatmap, stay_heatmap)], axis=-1
+-            )
++
++            def stage2_input(n):
++                with tf.device("/CPU:0"):
++                    path_heatmap, stay_heatmap = self._heatmaps(layout, n)
++                path_heatmap = path_heatmap.numpy()
++                stay_heatmap = stay_heatmap.numpy()
++                return np.concatenate(
++                    [layout, path_heatmap, stay_heatmap,
++                     _conflict_map(path_heatmap, stay_heatmap)], axis=-1
++                )
++
++            combined = None
+             blocked = None
+             if self.direction_input:
+                 from .direction import blocked_moves, d4_allow
+@@ -419,6 +441,8 @@
+             transforms = [(k, flip) for k in range(4) for flip in (False, True)] if self.tta else [(0, False)]
+             per_n = []
+             for n in self.objective_agents or [self.num_agents]:
++                if combined is None or self.heatmap_agents_input:
++                    combined = stage2_input(n)
+                 prediction = 0.0
+                 for k, flip in transforms:
+                     x = np.rot90(combined, k, axes=(1, 2))
+--- a/src/evaluator.py
++++ b/src/evaluator.py
+@@ -97,11 +97,15 @@
+         self.timeout = timeout
+         os.makedirs(self.tmp_dir, exist_ok=True)
+ 
+-    def evaluate(self, layout_info, individual_id, target_step, save_paths_dir=None, solver_override=None, seed=None, checkpoints=None):
++    def evaluate(self, layout_info, individual_id, target_step, save_paths_dir=None, solver_override=None, seed=None, checkpoints=None,
++                 heatmaps=False):
+         """Run RHCR for target_step steps.
+ 
+         checkpoints: optional list of earlier timesteps; the result then also
+         holds 'completed_tasks_at' = {step: tasks finished by that step}.
++        heatmaps: the result also holds 'heatmaps' = (path, stay), the Stage 1
++        labels of this run in the orientation of the model input image
++        (src/heatmap_labels.py), or None if paths.txt is missing.
+         """
+         map_basename = f"{individual_id}.map"
+         map_path = os.path.join(self.tmp_dir, map_basename)
+@@ -208,6 +212,15 @@
+         except Exception:
+             return None
+             
++        run_heatmaps = None
++        if heatmaps and os.path.exists(paths_txt):
++            from .heatmap_labels import heatmaps_from_run, orient_to_input
++            try:
++                run_heatmaps = orient_to_input(heatmaps_from_run(paths_txt, grid_path), grid_path,
++                                               layout_info['obstacles'])
++            except Exception as e:
++                print(f"Warning: Failed to build heatmaps from {paths_txt}: {e}")
++
+         # Copy solver.csv, tasks.txt and paths.txt to output directory if requested
+         if save_paths_dir is not None:
+             try:
+@@ -237,6 +250,8 @@
+         }
+         if checkpoints:
+             result['completed_tasks_at'] = completed_at
++        if heatmaps:
++            result['heatmaps'] = run_heatmaps
+         return result
+ 
+ class LLLGEvaluator:
+--- a/bench/build_benchmark.py
++++ b/bench/build_benchmark.py
+@@ -262,10 +262,23 @@
+                     done.add((row["layout_id"], int(row["num_agents"]), int(row["rhcr_seed"])))
+     checkpoints = sorted(c for c in set(args.checkpoints) if c < args.target_step)
+ 
++    # --heatmaps: also save the Stage 1 labels of each run to
++    # heatmaps/a<N>_s<seed>/<layout_id>.npy ((path, stay), indexed [x, y]).
++    # A run is then to do while its heatmap file is missing, even if its
++    # throughput is already in results.csv; such reruns are written to
++    # heatmaps/rerun_check.csv instead, to confirm they reproduce results.csv.
++    def heatmap_file(layout_id, a, s):
++        return os.path.join(args.out_dir, "heatmaps", f"a{a}_s{s}", f"{layout_id}.npy")
++
++    def to_do(layout_id, a, s):
++        if args.heatmaps:
++            return not os.path.exists(heatmap_file(layout_id, a, s))
++        return (layout_id, a, s) not in done
++
+     # Seed-major order: one full pass (all layouts x all agent counts) per seed,
+     # so a partial run is already usable.
+     jobs = [(layout, a, s) for s in args.seeds for a in args.agents for layout in layouts
+-            if (layout["layout_id"], a, s) not in done]
++            if to_do(layout["layout_id"], a, s)]
+     print(f"{len(jobs)} runs to do ({len(done)} already in {results_path})")
+     if not jobs:
+         return
+@@ -280,6 +293,15 @@
+     writer = csv.DictWriter(out, fieldnames=RESULT_FIELDS)
+     if new_file:
+         writer.writeheader()
++    check_writer = None
++    if args.heatmaps:
++        check_path = os.path.join(args.out_dir, "heatmaps", "rerun_check.csv")
++        os.makedirs(os.path.dirname(check_path), exist_ok=True)
++        new_check = not os.path.exists(check_path)
++        check_out = open(check_path, "a", newline="")
++        check_writer = csv.DictWriter(check_out, fieldnames=RESULT_FIELDS)
++        if new_check:
++            check_writer.writeheader()
+ 
+     def run(job):
+         layout, a, s = job
+@@ -288,7 +310,12 @@
+         res = None
+         if info is not None:
+             res = evaluators[a].evaluate(info, f"{layout['layout_id']}_a{a}_s{s}",
+-                                         target_step=args.target_step, seed=s, checkpoints=checkpoints)
++                                         target_step=args.target_step, seed=s, checkpoints=checkpoints,
++                                         heatmaps=args.heatmaps)
++            if res and args.heatmaps and res.get("heatmaps") is not None:
++                path = heatmap_file(layout["layout_id"], a, s)
++                os.makedirs(os.path.dirname(path), exist_ok=True)
++                np.save(path, np.stack(res["heatmaps"]))
+         base = {"layout_id": layout["layout_id"], "num_agents": a, "rhcr_seed": s,
+                 "solver": args.solver, "sim_time": args.target_step,
+                 "status": "ok" if res else ("invalid" if info is None else "failed"),
+@@ -313,14 +340,21 @@
+             for i, future in enumerate(as_completed(futures), 1):
+                 rows = future.result()
+                 with lock:
+-                    writer.writerows(rows)
+-                    out.flush()
++                    key = (rows[0]["layout_id"], rows[0]["num_agents"], rows[0]["rhcr_seed"])
++                    if check_writer is not None and key in done:
++                        check_writer.writerows(rows)
++                        check_out.flush()
++                    else:
++                        writer.writerows(rows)
++                        out.flush()
+                 if i % 100 == 0 or i == len(jobs):
+                     elapsed = time.time() - start
+                     print(f"{i}/{len(jobs)} runs, {elapsed:.0f}s elapsed, "
+                           f"~{elapsed / i * (len(jobs) - i):.0f}s left")
+     finally:
+         out.close()
++        if check_writer is not None:
++            check_out.close()
+ 
+ 
+ def main():
+@@ -357,6 +391,8 @@
+     p.add_argument("--timeout", type=int, default=3600, help="Wall-clock limit per RHCR run (seconds)")
+     p.add_argument("--workers", type=int, default=16)
+     p.add_argument("--limit", type=int, default=0, help="Only the first N layouts (for testing)")
++    p.add_argument("--heatmaps", action="store_true",
++                   help="Also save the path/stay heatmaps (Stage 1 labels) of every run; reruns runs without them")
+     p.add_argument("--lifelong_exe", default="/home/suzlab/search/RHCR/lifelong")
+     p.set_defaults(func=cmd_evaluate)
+ 
+--- a/src/surrogate_models.py
++++ b/src/surrogate_models.py
+@@ -23,6 +23,37 @@
+         config.update({"padding": self.padding})
+         return config
+ 
++@keras.utils.register_keras_serializable()
++class PassableMask(keras.layers.Layer):
++    """1 - obstacle channel of the layout input (the notebook's passable_mask Lambda)."""
++
++    def call(self, inputs):
++        return 1.0 - inputs[:, :, :, 0:1]
++
++
++@keras.utils.register_keras_serializable()
++class EdgeFadeMask(keras.layers.Layer):
++    """Constant (1, H, W, 1) mask rising linearly over the outer fade_width cells
++    (the notebook's edge_fade_mask Lambda, build_edge_fade_mask)."""
++
++    def __init__(self, height=18, width=18, fade_width=2, **kwargs):
++        super().__init__(**kwargs)
++        self.height, self.width, self.fade_width = height, width, fade_width
++
++    def call(self, inputs):
++        f = self.fade_width
++        ramp = tf.linspace(0.0, 1.0, f + 1)[1:]
++        h = tf.concat([ramp, tf.ones([self.height - 2 * f]), tf.reverse(ramp, [0])], axis=0)
++        w = tf.concat([ramp, tf.ones([self.width - 2 * f]), tf.reverse(ramp, [0])], axis=0)
++        mask = tf.reshape(h, [self.height, 1]) * tf.reshape(w, [1, self.width])
++        return tf.reshape(mask, [1, self.height, self.width, 1])
++
++    def get_config(self):
++        config = super().get_config()
++        config.update({"height": self.height, "width": self.width, "fade_width": self.fade_width})
++        return config
++
++
+ # Layers used by the transformer models. They were saved without a
+ # registration package, so they are passed to load_model via CUSTOM_OBJECTS.
+ # Definitions follow heatmap_path_transformer.ipynb.
+@@ -122,6 +153,9 @@
+ 
+ 
+ CUSTOM_OBJECTS = {
++    "ReflectionPadding2D": ReflectionPadding2D,
++    "PassableMask": PassableMask,
++    "EdgeFadeMask": EdgeFadeMask,
+     "TransformerBlock2D": TransformerBlock2D,
+     "Add2DPositionEmbedding": Add2DPositionEmbedding,
+     "AttentionPooling": AttentionPooling,
+--- a/train/train_stage2_multiN.py
++++ b/train/train_stage2_multiN.py
+@@ -22,6 +22,14 @@
+ blocks, x <- x * (1 + gamma(e)) + beta(e) per channel (FiLM), with gamma/beta
+ Dense layers that start at zero (so the start is again the single-N model).
+ 
++With --target eta (idea 1) the model learns eta = throughput / (N / d), d the
++mean Induct-Eject BFS distance of the layout (src/flow_cost.py), with the
++actual N of each sample; SurrogateEvaluator multiplies the bound back, and the
++metrics are on throughput.
++
++A --heatmap_model that takes N (train/train_stage1_multiN.py) gives heatmaps
++per (layout, N) sample instead of one per layout.
++
+ Data: RHCR labels at several N from benchmark-format directories (layouts.csv
+ + results.csv), e.g. bench/data/ga_train. Layouts whose group_id matches
+ --holdout are kept for validation. Train with one N (--agents 10) for a
+@@ -91,20 +99,32 @@
+                     groups.append(r["group_id"])
+     layouts = np.stack(inputs).astype(np.float32)
+ 
++    from src.flow_cost import uniform_sp_from_input
++    dist = np.array([uniform_sp_from_input(img) for img in layouts])
++
+     evaluator = SurrogateEvaluator(args.heatmap_model, os.path.join(PROJECT_ROOT, "model/filtered_throughput_predictor.keras"),
+-                                   target_step=1)
++                                   target_step=1, num_agents=int(N_CENTER))
+     evaluator._load_models()
++    rows, ns = np.asarray(rows), np.asarray(ns, dtype=np.float32)
++    if evaluator.heatmap_agents_input:
++        # Heatmaps depend on N: one input per (layout, N) sample
++        imgs, sample_n = layouts[rows], ns
++        x_dist = dist[rows]
++    else:
++        imgs, sample_n = layouts, np.full(len(layouts), N_CENTER, np.float32)
++        x_dist = dist
+     paths, stays = [], []
+-    for start in range(0, len(layouts), 256):
++    for start in range(0, len(imgs), 256):
+         with tf.device("/CPU:0"):
+-            p, s = evaluator._heatmap_model([layouts[start:start + 256]], training=False)
++            p, s = evaluator._heatmaps(imgs[start:start + 256], sample_n[start:start + 256, None])
+         paths.append(p.numpy())
+         stays.append(s.numpy())
+     path, stay = np.concatenate(paths), np.concatenate(stays)
+     conflict = (2.0 * path * stay) / (path + stay + 1e-8)
+-    x = np.concatenate([layouts, path, stay, conflict], axis=-1).astype(np.float32)
+-    return (x, np.asarray(rows), np.asarray(ns, dtype=np.float32), np.asarray(labels, dtype=np.float32),
+-            np.asarray(groups))
++    x = np.concatenate([imgs, path, stay, conflict], axis=-1).astype(np.float32)
++    if evaluator.heatmap_agents_input:
++        rows = np.arange(len(rows))
++    return x, rows, ns, np.asarray(labels, dtype=np.float32), np.asarray(groups), x_dist
+ 
+ 
+ def quadratic_through(ns, values):
+@@ -233,6 +253,8 @@
+     parser.add_argument("--seed", type=int, default=0)
+     parser.add_argument("--film", action="store_true",
+                         help="Also let N modulate the CNN features after each conv block (FiLM, zero-initialized)")
++    parser.add_argument("--target", choices=["throughput", "eta"], default="throughput",
++                        help="eta: learn throughput / (N / mean Induct-Eject distance) (see the module docstring)")
+     args = parser.parse_args()
+ 
+     os.environ["CUDA_VISIBLE_DEVICES"] = ""  # the GPU's cuDNN fails to initialize
+@@ -243,17 +265,28 @@
+     tf.keras.utils.set_random_seed(args.seed)
+     rng = np.random.default_rng(args.seed)
+ 
+-    x, row, ns, y, groups = load_data(args)
++    x, row, ns, y, groups, dist = load_data(args)
++    # Free-flow bound N / d of each sample; the model learns y / bound (ones for --target throughput)
++    if args.target == "eta":
++        ff = ns / dist[row]
++        keep = np.isfinite(dist[row]) & (ff > 0)
++        if not keep.all():
++            print(f"Dropping {int((~keep).sum())} samples with a disconnected Induct-Eject pair")
++        row, ns, y, groups, ff = row[keep], ns[keep], y[keep], groups[keep], ff[keep]
++    else:
++        ff = np.ones_like(y)
++    t = (y / ff).astype(np.float32)
+     hold = np.array([re.search(args.holdout, g) is not None for g in groups]) if args.holdout else np.zeros(len(y), bool)
+     tr, va = np.where(~hold)[0], np.where(hold)[0]
+     sets = np.array([held_set(g) for g in groups])
+     agents = sorted(set(ns[tr].tolist()))
+-    means = [float(y[tr][ns[tr] == n].mean()) for n in agents]
+-    stds = [float(y[tr][ns[tr] == n].std()) + 1e-8 for n in agents]
++    means = [float(t[tr][ns[tr] == n].mean()) for n in agents]
++    stds = [float(t[tr][ns[tr] == n].std()) + 1e-8 for n in agents]
++    label_means = [float(y[tr][ns[tr] == n].mean()) for n in agents]
+     mean_coef, std_coef = quadratic_through(agents, means), quadratic_through(agents, stds)
+-    print(f"{len(set(row.tolist()))} layouts, {len(y)} (layout, N) samples: train {len(tr)}, holdout {len(va)}")
+-    for n, m, s in zip(agents, means, stds):
+-        print(f"  N={int(n)}: train label mean={m:.4f} std={s:.4f}")
++    print(f"{len(set(row.tolist()))} inputs, {len(y)} (layout, N) samples: train {len(tr)}, holdout {len(va)}")
++    for n, m, s, lm in zip(agents, means, stds, label_means):
++        print(f"  N={int(n)}: train {args.target} mean={m:.4f} std={s:.4f}  (throughput mean={lm:.4f})")
+ 
+     H, W, C = x.shape[1:]
+     model = build_model(keras, layers, H, W, C, mean_coef, std_coef, film=args.film)
+@@ -269,7 +302,7 @@
+                 ks = rng.integers(0, 4, len(idx))
+                 fl = rng.random(len(idx)) < 0.5
+                 xb = np.stack([d4(v, k, f) for v, k, f in zip(xb, ks, fl)])
+-                yield (np.ascontiguousarray(xb), ns[idx, None]), y[idx, None]
++                yield (np.ascontiguousarray(xb), ns[idx, None]), t[idx, None]
+ 
+     ds = tf.data.Dataset.from_generator(
+         generator,
+@@ -313,7 +346,8 @@
+         for _ in range(steps):
+             (xb, nb), yb = next(it)
+             losses.append(float(train_step(xb, nb, yb)))
+-        m = per_n_metrics(y[va], predict_tta(model, x[row[va]], ns[va], tta=False), ns[va], sets[va]) if len(va) else {}
++        m = (per_n_metrics(y[va], predict_tta(model, x[row[va]], ns[va], tta=False) * ff[va], ns[va], sets[va])
++             if len(va) else {})
+         score = float(np.mean([v["kendall_tau"] for v in m.values()])) if m else -float(np.mean(losses))
+         history.append({"epoch": epoch + 1, "loss": float(np.mean(losses)),
+                         **{f"tau_{n}": v["kendall_tau"] for n, v in m.items()},
+@@ -328,22 +362,25 @@
+     model.load_weights(best_path)
+     train_seconds = time.time() - start
+ 
+-    final = per_n_metrics(y[va], predict_tta(model, x[row[va]], ns[va], tta=True), ns[va], sets[va]) if len(va) else {}
++    final = (per_n_metrics(y[va], predict_tta(model, x[row[va]], ns[va], tta=True) * ff[va], ns[va], sets[va])
++             if len(va) else {})
+     model_path = os.path.join(PROJECT_ROOT, "model", f"{args.name}_throughput_predictor.keras")
+     model.save(model_path)
+     meta = {
+         "label": "throughput",
+         "tta": True,
+         "agents_input": True,
+-        "source": f"train/train_stage2_multiN.py: Stage 2 with the number of agents as an input, trained on "
+-                  f"{args.data} at N={args.agents}, {args.target_step}-step labels. "
++        "target": args.target,
++        "source": f"train/train_stage2_multiN.py: Stage 2 with the number of agents as an input, target={args.target}, "
++                  f"trained on {args.data} at N={args.agents}, {args.target_step}-step labels. "
+                   f"Use with {os.path.relpath(args.heatmap_model, PROJECT_ROOT)}.",
+         "created_at": datetime.now().isoformat(timespec="seconds"),
+         "command": " ".join([sys.executable] + sys.argv),
+         "args": vars(args),
+         "train_agents": agents,
+-        "label_mean_per_n": dict(zip(map(int, agents), means)),
+-        "label_std_per_n": dict(zip(map(int, agents), stds)),
++        "label_mean_per_n": dict(zip(map(int, agents), label_means)),
++        "target_mean_per_n": dict(zip(map(int, agents), means)),
++        "target_std_per_n": dict(zip(map(int, agents), stds)),
+         "best_epoch": best["epoch"],
+         "holdout_metrics_tta": {str(k): v for k, v in final.items()},
+         "train_seconds": round(train_seconds, 1),
+--- a/bench/run_multiN_ga.sh
++++ b/bench/run_multiN_ga.sh
+@@ -3,14 +3,16 @@
+ # 500 generations, random mutation, GA seeds 1-5) with Stage 2 = mN_cond, which
+ # takes the number of agents as an input. The objective is the predicted
+ # throughput at --num_agents 10, 30 or 50. 15 runs in parallel.
+-# Usage: bash bench/run_multiN_ga.sh [MODEL_NAME [TAG]]  (default: mN_cond, mN)
++# Usage: bash bench/run_multiN_ga.sh [MODEL_NAME [TAG [HEATMAP_NAME]]]  (default: mN_cond, mN, filtered)
+ #   e.g. bash bench/run_multiN_ga.sh mN2_cond mN2  -> result_multiN/mN2_a{N}_s*
++#   HEATMAP_NAME: Stage 1 model/<name>_heatmap_predictor.keras (e.g. s1N, which takes N)
+ cd "$(dirname "$0")/.."
+ P=/home/suzlab/miniconda3/bin/python
+ OUT=result_multiN
+ MODEL=${1:-mN_cond}
+ TAG=${2:-mN}
+-COMMON="--pop_size 100 --generations 500 --disable_cache --use_surrogate --solver PBS --metric throughput --throughput_model model/${MODEL}_throughput_predictor.keras"
++HEATMAP=${3:-filtered}
++COMMON="--pop_size 100 --generations 500 --disable_cache --use_surrogate --solver PBS --metric throughput --throughput_model model/${MODEL}_throughput_predictor.keras --heatmap_model model/${HEATMAP}_heatmap_predictor.keras"
+ mkdir -p $OUT
+ for n in 10 30 50; do
+   for s in 1 2 3 4 5; do
+(new file) src/heatmap_labels.py
+--- /dev/null
++++ b/src/heatmap_labels.py
+@@ -0,0 +1,89 @@
++"""Stage 1 labels (path / stay heatmaps) from an RHCR run.
++
++Same computation as the notebook that made the CNN training labels
++(ifloat/notebooks/make_label/task/task_from_grid_2.ipynb, compute_advanced_heatmaps,
++keys 'mean' -> heatmaps_path and 'stay' -> heatmaps_stay):
++
++  path[c] = number of (agent, timestep) entries at cell c
++  stay[c] = timesteps spent waiting at c (an entry at the same cell as the
++            previous entry adds the time between them)
++
++each divided by its sum, indexed [x, y] with the .grid x/y columns
++(heatmaps_from_run reproduces the notebook labels exactly from the stored
++paths.txt). orient_to_input turns them to the model input image: a run on
++the stored .grid (or on a GA layout's convert_to_grid output) is the
++transpose of the image. The original training runs were the other way round,
++which is why their labels need no transpose.
++"""
++
++import numpy as np
++
++
++def grid_coords(grid_file):
++    """(width, height, {node id: (x, y)}) of an RHCR .grid file"""
++    with open(grid_file) as f:
++        lines = [line.strip() for line in f if line.strip()]
++    width, height = (int(v) for v in lines[1].split(",")[:2])
++    header = next(i for i, line in enumerate(lines) if line.lower().startswith("id,"))
++    coords = {}
++    for line in lines[header + 1:]:
++        parts = line.split(",")
++        coords[int(parts[0])] = (int(parts[3]), int(parts[4]))
++    return width, height, coords
++
++
++def heatmaps_from_run(paths_file, grid_file, normalize=True):
++    """(path, stay) float32 arrays of shape (width, height)"""
++    width, height, coords = grid_coords(grid_file)
++    path = np.zeros((width, height), dtype=np.float64)
++    stay = np.zeros((width, height), dtype=np.float64)
++    with open(paths_file) as f:
++        lines = [line.strip() for line in f if line.strip()]
++    if lines and lines[0].isdigit():
++        lines = lines[1:]  # number of agents
++    for line in lines:
++        prev = None
++        for seg in line.split(";"):
++            point = [p for p in seg.split(",") if p.strip()]
++            if not point:
++                continue
++            node = int(point[0])
++            t = int(point[2]) if len(point) >= 3 else 0
++            x, y = coords.get(node, (node % width, node // width))
++            if not (0 <= x < width and 0 <= y < height):
++                continue
++            path[x, y] += 1
++            if prev is not None and prev[0] == (x, y):
++                stay[x, y] += t - prev[1]
++            prev = ((x, y), t)
++    if normalize:
++        for m in (path, stay):
++            total = m.sum()
++            if total > 0:
++                m /= total
++    return path.astype(np.float32), stay.astype(np.float32)
++
++
++def orient_to_input(maps, grid_file, obstacles):
++    """maps ([x, y] of the .grid) in the orientation of the model input image,
++    whose obstacle channel is set at layout_info['obstacles'] (surrogate.
++    layout_info_to_model_input). The images are the transpose of the .grid
++    both for GA layouts (evaluator.convert_to_grid) and for the CNN training
++    layouts with their stored .grid files, so the check decides between the
++    two; anything else is an error."""
++    width, height, coords = grid_coords(grid_file)
++    on_grid = np.zeros((width, height), dtype=bool)
++    with open(grid_file) as f:
++        for line in f:
++            parts = line.strip().split(",")
++            if len(parts) > 4 and parts[1] == "Obstacle":
++                on_grid[int(parts[3]), int(parts[4])] = True
++    image = np.zeros((width, height), dtype=bool)
++    for x, y in obstacles:
++        if 0 <= x < width and 0 <= y < height:
++            image[x, y] = True
++    if (image == on_grid.T).all():
++        return tuple(np.ascontiguousarray(m.T) for m in maps)
++    if (image == on_grid).all():
++        return tuple(maps)
++    raise ValueError(f"Obstacles of {grid_file} match the model input neither as is nor transposed")
+(new file) train/train_stage1_multiN.py
+--- /dev/null
++++ b/train/train_stage1_multiN.py
+@@ -0,0 +1,346 @@
++"""Stage 1 (path / stay heatmaps) that takes the number of agents N as a second
++input, so the predicted congestion maps change with the fleet size.
++
++The network is the notebook's Stage 1 U-Net (ifloat/notebooks/model/task/
++heatmap_path.ipynb, build_heatmap_predictor: one encoder, a path and a stay
++decoder, softplus outputs times the passable mask, the path map also times the
++edge-fade mask). N modulates the features after each of the ten conv blocks:
++
++    e = Dense(32, relu)((N - 30) / 20)
++    x <- x * (1 + gamma(e)) + beta(e)       (per channel, FiLM)
++
++with gamma/beta Dense layers that start at zero, and the conv/BN/output weights
++copied from a trained single-N Stage 1 (--init_from), so before training the
++model gives exactly the single-N maps at every N.
++
++Labels: the path/stay heatmaps of the multi-N RHCR runs
++(bench/run_heatmap_labels.sh -> <data>/heatmaps/a<N>_s<seed>/<layout_id>.npy,
++src/heatmap_labels.py), at 1000 steps. Losses as in the notebook: SSIM +
++weighted log-cosh for the path map, weighted MSE (x5) for the stay map. The
++same D4 transform is applied to the input and both maps (the edge-fade and the
++spatial loss weights are D4-symmetric).
++
++Validation per held-out set (D = notebook's validation split, GA = GA runs
++19-20) and N; epoch 0 is the single-N model, i.e. the baseline.
++
++Example:
++  P=/home/suzlab/miniconda3/bin/python
++  $P train/train_stage1_multiN.py --name s1N --data bench/data/ga_train bench/data/trainset
++"""
++
++import argparse
++import csv
++import json
++import os
++import re
++import sys
++import time
++from datetime import datetime
++
++import numpy as np
++
++PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++sys.path.insert(0, PROJECT_ROOT)
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++
++from train_stage2_multiN import N_CENTER, N_SCALE, held_set
++from train_stage2_rank import d4
++
++
++def load_data(args):
++    """x (layout images), path, stay labels, N, group id per (layout, N) sample;
++    row = index of the sample's layout in x."""
++    from bench.build_benchmark import layout_info_of
++    import src.facility as facility
++    from src.surrogate import layout_info_to_model_input
++
++    facilities = facility.load_facilities_from_file(os.path.join(PROJECT_ROOT, "dataset/facilities_2_3.yaml"))
++    flow = facility.load_flow_pair_from_file(os.path.join(PROJECT_ROOT, "dataset/flows_2_3.yaml"))
++    inputs, rows, paths, stays, ns, groups = [], [], [], [], [], []
++    for d in args.data:
++        with open(os.path.join(d, "meta.json")) as f:
++            meta = json.load(f)
++        with open(os.path.join(d, "layouts.csv")) as f:
++            for r in csv.DictReader(f):
++                files = [(n, os.path.join(d, "heatmaps", f"a{n}_s{args.rhcr_seed}", f"{r['layout_id']}.npy"))
++                         for n in args.agents]
++                files = [(n, p) for n, p in files if os.path.exists(p)]
++                if not files:
++                    continue
++                inputs.append(layout_info_to_model_input(layout_info_of(r, facilities, flow, meta)))
++                for n, p in files:
++                    path, stay = np.load(p)
++                    rows.append(len(inputs) - 1)
++                    paths.append(path)
++                    stays.append(stay)
++                    ns.append(n)
++                    groups.append(r["group_id"])
++    return (np.stack(inputs).astype(np.float32), np.asarray(rows), np.stack(paths)[..., None].astype(np.float32),
++            np.stack(stays)[..., None].astype(np.float32), np.asarray(ns, dtype=np.float32), np.asarray(groups))
++
++
++def build_model(keras, layers, H, W, base_ch=32, film=True):
++    """The notebook's Stage 1 with N as a second input. Conv/BN layers get the
++    names Keras gave the notebook model (conv2d, conv2d_1, ...: encoder, path
++    decoder, stay decoder) so that copy_pretrained can match them by name."""
++    from src.surrogate_models import EdgeFadeMask, PassableMask, ReflectionPadding2D
++
++    count = {"conv2d": 0, "batch_normalization": 0}
++
++    def name(kind):
++        i = count[kind]
++        count[kind] += 1
++        return kind if i == 0 else f"{kind}_{i}"
++
++    x_in = keras.Input(shape=(H, W, 3), name="layout_input")
++    n_in = keras.Input(shape=(1,), name="num_agents")
++    n = layers.Rescaling(1.0 / N_SCALE, offset=-N_CENTER / N_SCALE, name="n_scaled")(n_in)
++    e = layers.Dense(32, activation="relu", name="n_embed")(n)
++    blocks = []
++
++    def conv_block(x, filters):
++        for _ in range(2):
++            x = ReflectionPadding2D(padding=(1, 1))(x)
++            x = layers.Conv2D(filters, 3, padding="valid", name=name("conv2d"))(x)
++            x = layers.BatchNormalization(name=name("batch_normalization"))(x)
++            x = layers.Activation("relu")(x)
++        if film:
++            i = len(blocks)
++            gamma = layers.Dense(filters, kernel_initializer="zeros", name=f"film{i}_gamma")(e)
++            beta = layers.Dense(filters, kernel_initializer="zeros", name=f"film{i}_beta")(e)
++            scale = layers.Reshape((1, 1, filters))(layers.Rescaling(1.0, offset=1.0)(gamma))
++            x = layers.Add()([layers.Multiply()([x, scale]), layers.Reshape((1, 1, filters))(beta)])
++        blocks.append(x)
++        return x
++
++    e1 = conv_block(x_in, base_ch)
++    e2 = conv_block(layers.MaxPooling2D(2)(e1), base_ch * 2)
++    e3 = conv_block(layers.MaxPooling2D(2)(e2), base_ch * 4)
++    b = conv_block(layers.MaxPooling2D(2)(e3), base_ch * 8)
++
++    def decoder(b):
++        x = b
++        for skip, filters in ((e3, base_ch * 4), (e2, base_ch * 2), (e1, base_ch)):
++            x = layers.UpSampling2D(2)(x)
++            x = layers.Resizing(skip.shape[1], skip.shape[2])(x)
++            x = conv_block(layers.Concatenate()([x, skip]), filters)
++        return layers.Resizing(H, W)(x)
++
++    d_path, d_stay = decoder(b), decoder(b)
++    passable = PassableMask(name="passable_mask")(x_in)
++    out_path = layers.Activation("softplus")(layers.Conv2D(1, 1, name="out_path_raw")(d_path))
++    out_path = layers.Multiply()([out_path, passable])
++    edge = EdgeFadeMask(H, W, fade_width=2, name="edge_fade_mask")(x_in)
++    out_path = layers.Multiply(name="path_heatmap")([out_path, edge])
++    out_stay = layers.Activation("softplus")(layers.Conv2D(1, 1, name="out_stay_raw")(d_stay))
++    out_stay = layers.Multiply(name="stay_heatmap")([out_stay, passable])
++    return keras.Model([x_in, n_in], [out_path, out_stay], name="HeatmapPredictorCNN_N")
++
++
++def copy_pretrained(model, src):
++    kinds = ("Conv2D", "BatchNormalization")
++    copied = 0
++    for layer in src.layers:
++        if type(layer).__name__ in kinds or "BatchNormalization" in type(layer).__name__:
++            model.get_layer(layer.name).set_weights(layer.get_weights())
++            copied += 1
++    return copied
++
++
++def path_loss(tf, y_true, y_pred):
++    """Notebook's ssim_logcosh_path_loss"""
++    H, W = tf.shape(y_true)[1], tf.shape(y_true)[2]
++    log_cosh = tf.math.log(tf.math.cosh(y_pred - y_true))
++    active = 1.0 + 4.0 * tf.cast(y_true > 0, tf.float32)
++    hc = tf.cast(tf.range(H), tf.float32)
++    wc = tf.cast(tf.range(W), tf.float32)
++    hw = 1.0 - 0.5 * tf.exp(-((hc - tf.cast(H - 1, tf.float32) / 2.0) ** 2) / (2.0 * (tf.cast(H, tf.float32) / 4.0) ** 2))
++    ww = 1.0 - 0.5 * tf.exp(-((wc - tf.cast(W - 1, tf.float32) / 2.0) ** 2) / (2.0 * (tf.cast(W, tf.float32) / 4.0) ** 2))
++    spatial = tf.reshape(hw, [1, -1, 1, 1]) * tf.reshape(ww, [1, 1, -1, 1])
++    ssim = tf.image.ssim(y_true, y_pred, max_val=1.0)
++    return tf.reduce_mean(active * spatial * log_cosh) + 0.5 * (1.0 - tf.reduce_mean(ssim))
++
++
++def stay_loss(tf, y_true, y_pred):
++    """Notebook's weighted_mse_stay"""
++    return tf.reduce_mean((1.0 + 10.0 * tf.cast(y_true > 0, tf.float32)) * tf.square(y_true - y_pred))
++
++
++def map_metrics(true, pred):
++    """Mean per-map Pearson correlation and mean absolute error (x1000)"""
++    t = true.reshape(len(true), -1)
++    p = pred.reshape(len(pred), -1)
++    tc, pc = t - t.mean(1, keepdims=True), p - p.mean(1, keepdims=True)
++    corr = (tc * pc).sum(1) / (np.sqrt((tc ** 2).sum(1) * (pc ** 2).sum(1)) + 1e-12)
++    return {"corr": float(corr.mean()), "mae_x1000": float(np.abs(t - p).mean() * 1000)}
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    parser.add_argument("--name", required=True, help="Output model/<name>_heatmap_predictor.keras")
++    parser.add_argument("--data", nargs="+", default=[os.path.join(PROJECT_ROOT, "bench/data/ga_train"),
++                                                      os.path.join(PROJECT_ROOT, "bench/data/trainset")])
++    parser.add_argument("--agents", type=int, nargs="+", default=[10, 30, 50])
++    parser.add_argument("--rhcr_seed", type=int, default=1)
++    parser.add_argument("--holdout", default=r"gadata_s(19|20)$|^D_val$",
++                        help="Regex on group_id kept for validation (D_val = the notebook's validation split)")
++    parser.add_argument("--init_from", default=os.path.join(PROJECT_ROOT, "model/filtered_heatmap_predictor.keras"),
++                        help="Single-N Stage 1 whose weights start the model ('' = from scratch)")
++    parser.add_argument("--no_film", dest="film", action="store_false",
++                        help="Without the N input's FiLM layers (single-N model retrained on the same labels)")
++    parser.add_argument("--epochs", type=int, default=15)
++    parser.add_argument("--batch_size", type=int, default=32)
++    parser.add_argument("--lr", type=float, default=3e-4)
++    parser.add_argument("--warmup_epochs", type=int, default=1)
++    parser.add_argument("--stay_weight", type=float, default=5.0)
++    parser.add_argument("--seed", type=int, default=0)
++    args = parser.parse_args()
++
++    os.environ["CUDA_VISIBLE_DEVICES"] = ""  # the GPU's cuDNN fails to initialize
++    import tensorflow as tf
++    from tensorflow import keras
++    from tensorflow.keras import layers
++
++    tf.keras.utils.set_random_seed(args.seed)
++    rng = np.random.default_rng(args.seed)
++
++    x, row, path, stay, ns, groups = load_data(args)
++    hold = np.array([re.search(args.holdout, g) is not None for g in groups]) if args.holdout else np.zeros(len(ns), bool)
++    tr, va = np.where(~hold)[0], np.where(hold)[0]
++    sets = np.array([held_set(g) for g in groups])
++    print(f"{len(x)} layouts, {len(ns)} (layout, N) samples: train {len(tr)}, holdout {len(va)}")
++    for n in args.agents:
++        print(f"  N={n}: {int((ns[tr] == n).sum())} train, {int((ns[va] == n).sum())} holdout")
++
++    H, W = x.shape[1:3]
++    model = build_model(keras, layers, H, W, film=args.film)
++    if args.init_from:
++        from src.surrogate import SurrogateEvaluator
++        ev = SurrogateEvaluator(args.init_from, os.path.join(PROJECT_ROOT, "model/filtered_throughput_predictor.keras"),
++                                target_step=1)
++        ev._load_models()
++        print(f"Copied {copy_pretrained(model, ev._heatmap_model)} layers from {args.init_from}")
++        # Check: with zero FiLM the model must reproduce the single-N maps
++        k = min(8, len(x))
++        p0, s0 = ev._heatmap_model([x[:k]], training=False)
++        p1, s1 = model([x[:k], np.full((k, 1), 50.0, np.float32)], training=False)
++        diff = max(float(np.abs(p0 - p1).max()), float(np.abs(s0 - s1).max()))
++        print(f"  start == single-N model: max |diff| = {diff:.2e}")
++        if diff > 1e-5:
++            raise RuntimeError("The copied model does not reproduce the single-N Stage 1")
++
++    def generator():
++        while True:
++            order = rng.permutation(tr)
++            for start in range(0, len(order) - args.batch_size + 1, args.batch_size):
++                idx = order[start:start + args.batch_size]
++                ks = rng.integers(0, 4, len(idx))
++                fl = rng.random(len(idx)) < 0.5
++                xb = np.stack([d4(v, k, f) for v, k, f in zip(x[row[idx]], ks, fl)])
++                pb = np.stack([d4(v, k, f) for v, k, f in zip(path[idx], ks, fl)])
++                sb = np.stack([d4(v, k, f) for v, k, f in zip(stay[idx], ks, fl)])
++                yield (np.ascontiguousarray(xb), ns[idx, None]), (np.ascontiguousarray(pb), np.ascontiguousarray(sb))
++
++    spec = tf.TensorSpec((None, H, W, 1), tf.float32)
++    ds = tf.data.Dataset.from_generator(
++        generator,
++        output_signature=((tf.TensorSpec((None, H, W, 3), tf.float32), tf.TensorSpec((None, 1), tf.float32)),
++                          (spec, spec)),
++    ).prefetch(4)
++    steps = len(tr) // args.batch_size
++    warmup = args.warmup_epochs * steps
++    schedule = keras.optimizers.schedules.CosineDecay(
++        initial_learning_rate=1e-6, decay_steps=args.epochs * steps - warmup, alpha=1e-2,
++        warmup_target=args.lr, warmup_steps=warmup)
++    optimizer = keras.optimizers.Adam(learning_rate=schedule, clipnorm=1.0)
++
++    @tf.function
++    def train_step(xb, nb, pb, sb):
++        with tf.GradientTape() as tape:
++            pp, sp = model([xb, nb], training=True)
++            lp, ls = path_loss(tf, pb, pp), stay_loss(tf, sb, sp)
++            loss = lp + args.stay_weight * ls
++        grads = tape.gradient(loss, model.trainable_variables)
++        optimizer.apply_gradients(zip(grads, model.trainable_variables))
++        return loss
++
++    def predict(idx, batch_size=256):
++        pp, sp = [], []
++        for start in range(0, len(idx), batch_size):
++            j = idx[start:start + batch_size]
++            p, s = model([x[row[j]], ns[j, None]], training=False)
++            pp.append(np.asarray(p))
++            sp.append(np.asarray(s))
++        return np.concatenate(pp), np.concatenate(sp)
++
++    def evaluate():
++        pp, sp = predict(va)
++        out = {"loss": float(path_loss(tf, path[va], pp) + args.stay_weight * stay_loss(tf, stay[va], sp))}
++        for st in sorted(set(sets[va].tolist())):
++            for n in args.agents:
++                m = (sets[va] == st) & (ns[va] == n)
++                if m.sum():
++                    for k, v in map_metrics(path[va][m], pp[m]).items():
++                        out[f"{st}@N{n}_path_{k}"] = v
++                    for k, v in map_metrics(stay[va][m], sp[m]).items():
++                        out[f"{st}@N{n}_stay_{k}"] = v
++        return out
++
++    def show(m):
++        return " ".join(f"{k.split('_')[0]}:{m[k]:.3f}" for k in m if k.endswith("path_corr")) + \
++            " | stay " + " ".join(f"{k.split('_')[0]}:{m[k]:.3f}" for k in m if k.endswith("stay_corr"))
++
++    run_dir = os.path.join(PROJECT_ROOT, "train", "runs", args.name)
++    os.makedirs(run_dir, exist_ok=True)
++    best_path = os.path.join(run_dir, "best.weights.h5")
++    baseline = evaluate()
++    print(f"epoch 0 (start) holdout loss={baseline['loss']:.5f}  path corr {show(baseline)}", flush=True)
++    history = [{"epoch": 0, **baseline}]
++    best = {"loss": baseline["loss"], "epoch": 0}
++    model.save_weights(best_path)
++    it = iter(ds)
++    start = time.time()
++    for epoch in range(args.epochs):
++        losses = []
++        for _ in range(steps):
++            (xb, nb), (pb, sb) = next(it)
++            losses.append(float(train_step(xb, nb, pb, sb)))
++        m = evaluate()
++        history.append({"epoch": epoch + 1, "train_loss": float(np.mean(losses)), **m})
++        if m["loss"] < best["loss"]:
++            best.update(loss=m["loss"], epoch=epoch + 1)
++            model.save_weights(best_path)
++        print(f"epoch {epoch + 1}/{args.epochs} train={np.mean(losses):.5f} holdout loss={m['loss']:.5f}  "
++              f"path corr {show(m)}  (best @ {best['epoch']})", flush=True)
++    model.load_weights(best_path)
++    train_seconds = time.time() - start
++    final = evaluate()
++
++    model_path = os.path.join(PROJECT_ROOT, "model", f"{args.name}_heatmap_predictor.keras")
++    model.save(model_path)
++    meta = {
++        "agents_input": True,
++        "source": f"train/train_stage1_multiN.py: Stage 1 with the number of agents as an input"
++                  f"{' (FiLM)' if args.film else ' (no FiLM: N is ignored)'}, trained on the heatmaps of "
++                  f"{args.data} at N={args.agents}, RHCR seed {args.rhcr_seed}, 1000 steps"
++                  + (f", starting from {os.path.relpath(args.init_from, PROJECT_ROOT)}" if args.init_from else "") + ".",
++        "created_at": datetime.now().isoformat(timespec="seconds"),
++        "command": " ".join([sys.executable] + sys.argv),
++        "args": vars(args),
++        "best_epoch": best["epoch"],
++        "holdout_start": baseline,
++        "holdout_final": final,
++        "train_seconds": round(train_seconds, 1),
++    }
++    with open(os.path.splitext(model_path)[0] + ".json", "w") as f:
++        json.dump(meta, f, indent=2, ensure_ascii=False, default=str)
++    with open(os.path.join(run_dir, "history.json"), "w") as f:
++        json.dump(history, f, indent=2)
++    print(f"\nSaved {model_path} (best epoch {best['epoch']}, {train_seconds:.0f}s)")
++    print("holdout, start -> final:")
++    for k in final:
++        print(f"  {k}: {baseline[k]:.4f} -> {final[k]:.4f}")
++
++
++if __name__ == "__main__":
++    main()
+(new file) train/run_eta_multiN.sh
+--- /dev/null
++++ b/train/run_eta_multiN.sh
+@@ -0,0 +1,35 @@
++#!/bin/bash
++# eta x multi-N (2026-11-07): Stage 2 learns eta = throughput / (N / d) at
++# N = 10/30/50, and Stage 1 takes N too. Same data and Stage 2 body as mN2_film
++# (bench/data/ga_train + trainset, 1000 steps, RHCR seed 1, FiLM).
++#   bash train/run_eta_multiN.sh stage2_fixed  -> mNf_eta        (Stage 1 = filtered, N-blind)
++#   bash train/run_eta_multiN.sh stage1        -> s1N            (Stage 1 with N, FiLM)
++#                                                 s1N_nofilm     (same labels, N ignored: control)
++#   bash train/run_eta_multiN.sh stage2_s1N    -> mNf_eta_s1N    (proposal: both)
++#                                                 mNf_s1N        (Stage 1 with N, throughput target)
++#                                                 mNf_eta_s1N0   (control Stage 1, eta target)
++# stage1 and stage2_s1N need the heatmap labels (bench/run_heatmap_labels.sh).
++cd "$(dirname "$0")/.."
++P=/home/suzlab/miniconda3/bin/python
++D="--data bench/data/ga_train bench/data/trainset"
++S2="$P train/train_stage2_multiN.py $D --agents 10 30 50 --film --epochs 40"
++run() { name=$1; shift; "$@" > "train/runs/$name.log" 2>&1 && echo "done $name $(date +%T)" || echo "FAILED $name $(date +%T)"; }
++mkdir -p train/runs
++case "$1" in
++  stage2_fixed)
++    run mNf_eta $S2 --name mNf_eta --target eta --init_from_model model/eta_huber_ft_throughput_predictor.keras ;;
++  stage1)
++    run s1N $P train/train_stage1_multiN.py --name s1N $D &
++    run s1N_nofilm $P train/train_stage1_multiN.py --name s1N_nofilm --no_film $D &
++    wait ;;
++  stage2_s1N)
++    run mNf_eta_s1N $S2 --name mNf_eta_s1N --target eta --heatmap_model model/s1N_heatmap_predictor.keras \
++      --init_from_model model/eta_huber_ft_throughput_predictor.keras &
++    run mNf_s1N $S2 --name mNf_s1N --heatmap_model model/s1N_heatmap_predictor.keras \
++      --init_from_model model/s5_huber_ft_throughput_predictor.keras &
++    run mNf_eta_s1N0 $S2 --name mNf_eta_s1N0 --target eta --heatmap_model model/s1N_nofilm_heatmap_predictor.keras \
++      --init_from_model model/eta_huber_ft_throughput_predictor.keras &
++    wait ;;
++  *) echo "usage: $0 stage2_fixed|stage1|stage2_s1N"; exit 1 ;;
++esac
++echo "=== $1 done $(date +%T) ==="
+(new file) bench/run_heatmap_labels.sh
+--- /dev/null
++++ b/bench/run_heatmap_labels.sh
+@@ -0,0 +1,14 @@
++#!/bin/bash
++# Stage 1 labels at several agent counts (2026-11-07): rerun the multi-N labels
++# (RHCR seed 1, 1000 steps, N = 10/30/50) of the GA region and the CNN training
++# layouts and keep the path/stay heatmaps of every run
++# (bench/data/<set>/heatmaps/a<N>_s1/<layout_id>.npy). RHCR is deterministic, so
++# the reruns must reproduce results.csv (checked in heatmaps/rerun_check.csv).
++cd "$(dirname "$0")/.."
++P=/home/suzlab/miniconda3/bin/python
++for D in ga_train trainset; do
++  $P -u bench/build_benchmark.py evaluate --out_dir bench/data/$D --agents 10 30 50 --seeds 1 \
++    --workers ${WORKERS:-24} --heatmaps >> bench/data/$D/heatmaps.log 2>&1
++  echo "done $D $(date +%T)"
++done
++echo "=== heatmap labels done $(date +%T) ==="

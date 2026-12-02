@@ -1,0 +1,25 @@
+# --- Python ---
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# --- 実験結果・データ（大容量。git では管理しない） ---
+dataset/
+result/
+result_*/
+bench/data/
+out_detailed_results_PBS/
+cache50/
+train/cache/
+fitness_cache.json
+*.log
+
+# --- 学習済みモデル・配列データ ---
+model/
+*.keras
+*.h5
+*.npy
+*.npz
+
+# --- 一時ファイル ---
+scratch/

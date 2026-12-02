@@ -1,0 +1,272 @@
+--- a/src/flow_cost.py
++++ b/src/flow_cost.py
+@@ -77,6 +77,26 @@
+     return num_agents / costs["uniform_sp"]
+ 
+ 
++def uniform_sp_from_input(model_input):
++    """uniform_sp from the 3-channel model input (obstacle, source, goal).
++
++    The CNN training layouts exist only as such images, so the "eta" Stage 2
++    target (train/train_stage2_rank.py --target eta) computes the free-flow
++    bound from the image both in training and in SurrogateEvaluator. A cell
++    marked both source and goal is taken as Induct, which is what the first
++    label usually is in evaluator.convert_to_grid (Kendall tau of 30/uniform_sp
++    against throughput on bench/data/ga_train: 0.572 vs 0.580 with the exact
++    labels, and 0.536 if such cells counted as both).
++    """
++    obstacles = {tuple(c) for c in np.argwhere(model_input[..., 0] > 0.5)}
++    inducts = [tuple(c) for c in np.argwhere(model_input[..., 1] > 0.5)]
++    ex, ey = np.nonzero((model_input[..., 2] > 0.5) & (model_input[..., 1] <= 0.5))
++    if not inducts or len(ex) == 0:
++        return np.inf
++    grid_size = model_input.shape[:2]
++    return float(np.mean([bfs_distances(i, grid_size, obstacles)[ex, ey] for i in inducts]))
++
++
+ class FlowCostEvaluator:
+     """GA evaluator for metric='flow_cost' (no simulation).
+ 
+--- a/src/surrogate.py
++++ b/src/surrogate.py
+@@ -246,6 +246,7 @@
+         self.label_std = 1.0
+         self.tta = False
+         self.agents_input = False
++        self.target = "throughput"
+         meta_path = os.path.splitext(self.throughput_model_path)[0] + ".json"
+         if not os.path.isfile(meta_path):
+             return
+@@ -259,6 +260,16 @@
+         # the moves a one-way aisle forbids
+         self.direction_input = bool(meta.get("direction_input", False))
+         self.agents_input = bool(meta.get("agents_input", False))
++        # target "eta": the model predicts throughput / free-flow bound
++        # (num_agents / mean Induct-Eject distance, src/flow_cost.py), and the
++        # bound is multiplied back here. Models without agents_input learned eta
++        # at free_flow_agents agents, so that N is used for the bound.
++        self.target = meta.get("target", "throughput")
++        self.free_flow_agents = meta.get("free_flow_agents")
++        if self.target not in ("throughput", "eta"):
++            raise ValueError(f"Unknown surrogate target '{self.target}' in {meta_path}")
++        if self.target == "eta" and self.label != "throughput":
++            raise ValueError("An eta model must have label 'throughput'.")
+         if self.objective_agents:
+             if not self.agents_input:
+                 raise ValueError("A multi-N objective needs a model that takes the number of agents.")
+@@ -400,6 +411,9 @@
+             if self.direction_input:
+                 from .direction import blocked_moves, d4_allow
+                 blocked = np.stack([blocked_moves(li) for li in layout_infos[start:start + self.batch_size]])
++            if self.target == "eta":
++                from .flow_cost import uniform_sp_from_input
++                uniform_sp = np.array([uniform_sp_from_input(img) for img in layout])
+             # With TTA, average over the 8 rotations/flips of the grid, as the
+             # model was trained with that augmentation.
+             transforms = [(k, flip) for k in range(4) for flip in (False, True)] if self.tta else [(0, False)]
+@@ -419,7 +433,10 @@
+                     with tf.device("/CPU:0"):
+                         out = self._throughput_model(inputs, training=False)
+                     prediction = prediction + np.asarray(out).reshape(-1)
+-                per_n.append(prediction / len(transforms))
++                prediction = prediction / len(transforms)
++                if self.target == "eta":
++                    prediction = prediction * (float(n if self.agents_input else self.free_flow_agents) / uniform_sp)
++                per_n.append(prediction)
+             predictions.append(np.stack(per_n, axis=1))
+         predictions = np.maximum(
+             0.0, np.concatenate(predictions) * self.label_std + self.label_mean
+--- a/train/train_stage2_rank.py
++++ b/train/train_stage2_rank.py
+@@ -19,6 +19,15 @@
+   listnet  cross entropy between softmax(z_true / tau) and softmax(z_pred / tau)
+   hybrid   huber + rank_weight * toprank
+ 
++Target (--target):
++  throughput  the label itself (as before)
++  eta         label / free-flow bound, where the bound is N / mean Induct-Eject
++              BFS distance (src/flow_cost.py, N = 30 as in the labels). GA
++              layouts exceed the training labels in throughput but not in eta,
++              so the model stays inside its training range and the analytic
++              bound carries the extrapolation. SurrogateEvaluator multiplies
++              the bound back (meta "target": "eta"); metrics are on throughput.
++
+ Extra data (Step 5): --extra DIR adds the RHCR-labelled layouts of a benchmark-format
+ directory (layouts.csv + results.csv, e.g. bench/data/ga_train) to the training set.
+ Layouts whose group_id matches --extra_holdout are kept out of training and
+@@ -48,6 +57,7 @@
+ DATA_DIR = "/media/suzlab/SSD_2TB/ifloat/notebooks/data_set/training_label/from_grid"
+ CACHE_DIR = os.path.join(PROJECT_ROOT, "train", "cache")
+ SEED = 42
++LABEL_AGENTS = 30  # agents behind the cached labels (one 30-agent RHCR run per layout)
+ 
+ 
+ def notebook_split(n, test_size=0.1, random_state=SEED):
+@@ -99,6 +109,20 @@
+     print(f"Saved Stage 2 inputs for {n} layouts to {out}")
+ 
+ 
++def uniform_sp_of(layouts, cache_file=None):
++    """uniform_sp (mean Induct-Eject BFS distance) of each 3-channel layout,
++    cached in cache_file since the 28k training layouts take a few minutes."""
++    from src.flow_cost import uniform_sp_from_input
++    if cache_file and os.path.exists(cache_file):
++        usp = np.load(cache_file)
++        if len(usp) == len(layouts):
++            return usp
++    usp = np.array([uniform_sp_from_input(img) for img in layouts])
++    if cache_file:
++        np.save(cache_file, usp)
++    return usp
++
++
+ def load_extra(args):
+     """Inputs (layouts + Stage 1 heatmaps + conflict), labels and group ids of
+     the --extra directories. The label is the mean throughput over the RHCR
+@@ -263,21 +287,45 @@
+     conflict = (2.0 * path * stay) / (path + stay + 1e-8)
+     x_all = np.concatenate([data["layouts"][keep], path, stay, conflict], axis=-1).astype(np.float32)
+     y_all = data["labels"][keep].astype(np.float32)
++    # Free-flow bound of each layout; the model learns y / bound (ones for --target throughput)
++    if args.target == "eta":
++        usp = uniform_sp_of(data["layouts"], os.path.splitext(cache_path(args.heatmap_model))[0] + "_uniform_sp.npy")
++        ff_all = (LABEL_AGENTS / usp[keep]).astype(np.float32)
++        if not np.all(ff_all > 0):
++            raise RuntimeError(f"{np.sum(ff_all <= 0)} training layouts have a disconnected Induct-Eject pair")
++    else:
++        ff_all = np.ones_like(y_all)
+ 
+     # Same split as the notebook (split seed fixed to 42 regardless of --seed)
+     idx_tr, idx_te = notebook_split(len(y_all))
+     x_tr, y_tr, x_te, y_te = x_all[idx_tr], y_all[idx_tr], x_all[idx_te], y_all[idx_te]
+-    x_ho = y_ho = None
++    ff_tr, ff_te = ff_all[idx_tr], ff_all[idx_te]
++    x_ho = y_ho = ff_ho = None
+     if args.extra:
+         x_ex, y_ex, g_ex = load_extra(args)
++        if args.target == "eta":
++            if args.extra_agents != LABEL_AGENTS:
++                raise ValueError(f"--target eta assumes {LABEL_AGENTS}-agent labels")
++            usp_ex = uniform_sp_of(x_ex[..., :3])
++            keep_ex = np.isfinite(usp_ex)
++            x_ex, y_ex, g_ex, usp_ex = x_ex[keep_ex], y_ex[keep_ex], g_ex[keep_ex], usp_ex[keep_ex]
++            ff_ex = (LABEL_AGENTS / usp_ex).astype(np.float32)
++        else:
++            ff_ex = np.ones_like(y_ex)
+         hold = np.array([bool(args.extra_holdout) and re.search(args.extra_holdout, g) is not None for g in g_ex])
+-        x_ho, y_ho = x_ex[hold], y_ex[hold]
++        x_ho, y_ho, ff_ho = x_ex[hold], y_ex[hold], ff_ex[hold]
+         x_tr = np.concatenate([x_tr] + [x_ex[~hold]] * args.extra_repeat)
+         y_tr = np.concatenate([y_tr] + [y_ex[~hold]] * args.extra_repeat)
++        ff_tr = np.concatenate([ff_tr] + [ff_ex[~hold]] * args.extra_repeat)
+         print(f"extra: {len(y_ex)} layouts ({(~hold).sum()} x{args.extra_repeat} to train, {hold.sum()} held out), "
+               f"label mean={y_ex.mean():.4f} max={y_ex.max():.4f}")
+-    y_mean, y_std = float(y_tr.mean()), float(y_tr.std()) + 1e-8
+-    print(f"{args.subset}: train {len(y_tr)}, val {len(y_te)}, label mean={y_mean:.4f} std={y_std:.4f}")
++    # Training target: throughput, or eta = throughput / free-flow bound
++    t_tr = y_tr / ff_tr
++    if args.target == "eta":
++        print(f"eta: train max={t_tr.max():.4f}"
++              + (f", extra max={(y_ex / ff_ex).max():.4f}" if args.extra else ""))
++    y_mean, y_std = float(t_tr.mean()), float(t_tr.std()) + 1e-8
++    print(f"{args.subset}: train {len(y_tr)}, val {len(y_te)}, {args.target} mean={y_mean:.4f} std={y_std:.4f}")
+ 
+     H, W, C = x_tr.shape[1:]
+     model = build_throughput_predictor(keras, layers, H, W, C, y_mean=y_mean, y_std=y_std)
+@@ -286,13 +334,13 @@
+ 
+     def generator():
+         while True:
+-            for idx in batch_indices(rng, y_tr, args.batch_size, args.local_frac, args.local_span):
++            for idx in batch_indices(rng, t_tr, args.batch_size, args.local_frac, args.local_span):
+                 xb = x_tr[idx]
+                 if args.augment:
+                     ks = rng.integers(0, 4, len(idx))
+                     fl = rng.random(len(idx)) < 0.5
+                     xb = np.stack([d4(x, k, f) for x, k, f in zip(xb, ks, fl)])
+-                yield np.ascontiguousarray(xb), y_tr[idx, None]
++                yield np.ascontiguousarray(xb), t_tr[idx, None]
+ 
+     ds = tf.data.Dataset.from_generator(
+         generator,
+@@ -317,10 +365,10 @@
+     class Select(keras.callbacks.Callback):
+         """Keep the epoch with the best validation score (no TTA, for speed)."""
+         def on_epoch_end(self, epoch, logs=None):
+-            m = val_metrics(y_te, predict_tta(model, x_te, tta=False))
++            m = val_metrics(y_te, predict_tta(model, x_te, tta=False) * ff_te)
+             m.update(epoch=epoch + 1, loss=float(logs["loss"]))
+             if y_ho is not None and len(y_ho):
+-                for k, v in val_metrics(y_ho, predict_tta(model, x_ho, tta=False)).items():
++                for k, v in val_metrics(y_ho, predict_tta(model, x_ho, tta=False) * ff_ho).items():
+                     m[f"extra_{k}"] = v
+             history.append(m)
+             if m[args.select] > best["score"]:
+@@ -342,28 +390,31 @@
+     scale, offset = 1.0, 0.0
+     if args.loss in ("ranknet", "toprank", "listnet"):
+         s_tr = predict_tta(model, x_tr, tta=False)
+-        scale, offset = np.polyfit(s_tr, y_tr, 1)
++        scale, offset = np.polyfit(s_tr, t_tr, 1)
+         if scale <= 0:
+             raise RuntimeError(f"Calibration slope is not positive ({scale}); the model did not learn the order")
+     final = model
+     if (scale, offset) != (1.0, 0.0):
+         final = keras.Model(model.input, layers.Rescaling(float(scale), float(offset), name="calibration")(model.output))
+ 
+-    val = val_metrics(y_te, predict_tta(final, x_te, tta=True))
+-    val_extra = val_metrics(y_ho, predict_tta(final, x_ho, tta=True)) if y_ho is not None and len(y_ho) else None
++    val = val_metrics(y_te, predict_tta(final, x_te, tta=True) * ff_te)
++    val_extra = (val_metrics(y_ho, predict_tta(final, x_ho, tta=True) * ff_ho)
++                 if y_ho is not None and len(y_ho) else None)
+     os.makedirs(os.path.join(PROJECT_ROOT, "model"), exist_ok=True)
+     model_path = os.path.join(PROJECT_ROOT, "model", f"{args.name}_throughput_predictor.keras")
+     final.save(model_path)
+     meta = {
+         "label": "throughput",
+         "tta": True,
+-        "source": f"train/train_stage2_rank.py: Stage 2 retrained with loss={args.loss} on the {args.subset} "
++        "target": args.target,
++        "source": f"train/train_stage2_rank.py: Stage 2 retrained with loss={args.loss}, target={args.target} on the {args.subset} "
+                   f"training layouts (5000-step labels)"
+                   + (f" + extra {args.extra}" if args.extra else "") + f". Use with {os.path.relpath(args.heatmap_model, PROJECT_ROOT)}.",
+         "created_at": datetime.now().isoformat(timespec="seconds"),
+         "command": " ".join([sys.executable] + sys.argv),
+         "args": vars(args) | {"func": None},
+         "best_epoch": best["epoch"],
++        **({"free_flow_agents": LABEL_AGENTS} if args.target == "eta" else {}),
+         "calibration": {"scale": float(scale), "offset": float(offset)},
+         "val_metrics_tta": val,
+         "extra_holdout_metrics_tta": val_extra,
+@@ -394,6 +445,8 @@
+     p = sub.add_parser("train", parents=[common], help="Train Stage 2")
+     p.add_argument("--name", required=True, help="Output model/<name>_throughput_predictor.keras")
+     p.add_argument("--loss", choices=["huber", "ranknet", "toprank", "listnet", "hybrid"], required=True)
++    p.add_argument("--target", choices=["throughput", "eta"], default="throughput",
++                   help="eta: learn throughput / free-flow bound (see the module docstring)")
+     p.add_argument("--subset", choices=["filtered", "all"], default="filtered")
+     p.add_argument("--local_frac", type=float, default=0.0,
+                    help="Share of batches drawn from layouts with similar labels (hard pairs)")
+(new file) train/run_eta.sh
+--- /dev/null
++++ b/train/run_eta.sh
+@@ -0,0 +1,19 @@
++#!/bin/bash
++# eta target (2026-11-07): Stage 2 learns throughput / free-flow bound
++# (30 / mean Induct-Eject distance) instead of throughput, so GA layouts above
++# the training labels stay inside the training range. Same settings as the
++# throughput models it is compared with:
++#   eta_huber    <-> s3_huber     (training layouts only)
++#   eta_s5_huber <-> s5_huber     (+ bench/data/ga_train, from scratch)
++#   eta_huber_ft <-> s5_huber_ft  (eta_huber fine-tuned with ga_train)
++cd "$(dirname "$0")/.."
++P=/home/suzlab/miniconda3/bin/python
++T="$P train/train_stage2_rank.py train --device cpu --seed 0 --loss huber --target eta"
++EXTRA="--extra bench/data/ga_train --extra_holdout gadata_s(19|20)$"
++run() { name=$1; shift; $T --name "$name" "$@" > "train/runs/$name.log" 2>&1 && echo "done $name $(date +%T)" || echo "FAILED $name $(date +%T)"; }
++mkdir -p train/runs
++run eta_s5_huber --epochs 60 $EXTRA &
++run eta_huber --epochs 60 && \
++  run eta_huber_ft --epochs 15 --warmup_epochs 1 --lr 3e-4 --init_from train/runs/eta_huber/best.weights.h5 $EXTRA
++wait
++echo "=== eta training done $(date +%T) ==="

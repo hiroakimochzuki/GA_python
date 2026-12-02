@@ -1,0 +1,49 @@
+--- changelog/orig_20261108/evaluator.py	2026-11-08 01:23:54.107719070 +0900
++++ src/evaluator.py	2026-11-08 01:24:01.651647061 +0900
+@@ -112,7 +112,17 @@
+         scen_path = os.path.join(self.tmp_dir, f"{individual_id}.scen")
+         grid_path = os.path.join(self.tmp_dir, f"{individual_id}.grid")
+         output_folder = os.path.join(self.tmp_dir, f"results_{individual_id}")
+-        
++        # RHCR caches its heuristic table as <grid without .grid>_heuristics_table.txt
++        # and loads it on the next run with the same grid name. A loaded table
++        # gives a different run from a freshly computed one (same seed: T00005 at
++        # 10 agents, 727 vs 791 tasks; checked 2026-11-08), so remove it before
++        # and after every run: each run then matches a first run of that layout.
++        heuristic_tables = [grid_path[:-len(".grid")] + suffix
++                            for suffix in ("_heuristics_table.txt", "_rotation_heuristics_table.txt")]
++        for table in heuristic_tables:
++            if os.path.exists(table):
++                os.remove(table)
++
+         save_map_file(layout_info['obstacles'], layout_info['grid_size'], map_path)
+         save_scenario_file(layout_info['agents'], map_basename, layout_info['grid_size'], scen_path)
+         
+@@ -241,7 +251,10 @@
+             shutil.rmtree(output_folder)
+         except Exception:
+             pass
+-            
++        for table in heuristic_tables:
++            if os.path.exists(table):
++                os.remove(table)
++
+         result = {
+             'completed_tasks': completed_tasks,
+             'total_runtime': total_runtime,
+--- changelog/orig_20261108/run_heatmap_labels.sh	2026-11-08 01:24:53.539189201 +0900
++++ bench/run_heatmap_labels.sh	2026-11-08 01:24:53.555189069 +0900
+@@ -2,8 +2,11 @@
+ # Stage 1 labels at several agent counts (2026-11-07): rerun the multi-N labels
+ # (RHCR seed 1, 1000 steps, N = 10/30/50) of the GA region and the CNN training
+ # layouts and keep the path/stay heatmaps of every run
+-# (bench/data/<set>/heatmaps/a<N>_s1/<layout_id>.npy). RHCR is deterministic, so
+-# the reruns must reproduce results.csv (checked in heatmaps/rerun_check.csv).
++# (bench/data/<set>/heatmaps/a<N>_s1/<layout_id>.npy). RHCR is deterministic as
++# long as it computes its heuristic table afresh (src/evaluator.py removes the
++# cached table since 2026-11-08), so the reruns must reproduce results.csv
++# (checked in heatmaps/rerun_check.csv). The first labelling (2026-11-07) loaded
++# the tables cached by the original runs and did not: heatmaps_cachedtable/.
+ cd "$(dirname "$0")/.."
+ P=/home/suzlab/miniconda3/bin/python
+ for D in ga_train trainset; do

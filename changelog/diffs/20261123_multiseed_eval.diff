@@ -1,0 +1,212 @@
+--- /dev/null	2026-11-16 13:18:16.712015141 +0900
++++ bench/eval_multiseed_holdout.py	2026-11-23 11:57:01.192213280 +0900
+@@ -0,0 +1,100 @@
++"""Stage 2 models trained on 1-seed vs multi-seed labels, on the training holdout.
++
++Holdout = layouts of bench/data/ga_train and bench/data/trainset whose group_id
++matches train_stage2_multiN.py's --holdout (never trained on). Every model is
++scored against the same labels: RHCR seed 1 only, mean of seeds 1-3, mean of
++seeds 1-5 (1000 steps, failed runs left out). Also reports how noisy the
++training labels were (spread of the 5 seeds per (layout, N)).
++
++  holdout_metrics.csv  per (model, label, set, N): kendall tau, spearman, MAE, bias,
++                       top-10% precision, plus RHCR_seed1 (seed 1 as the predictor
++                       of the seed 2-5 mean) as a noise ceiling
++  label_noise.csv      per (set, N): spread of the 5 seed throughputs
++
++  python bench/eval_multiseed_holdout.py
++"""
++import json, os, re, sys
++import numpy as np
++import pandas as pd
++from scipy import stats
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++sys.path.insert(0, ROOT)
++sys.path.insert(0, os.path.join(ROOT, "bench"))
++from build_benchmark import layout_info_of  # noqa: E402
++from eval_surrogate import predict  # noqa: E402
++import src.facility as facility  # noqa: E402
++
++HOLDOUT = r"gadata_s(19|20)$|^D_val$"
++S1 = "model/s1N_heatmap_predictor.keras"
++MODELS = ["mNf_eta_s1N", "mNf_eta_s1N_ms3", "mNf_eta_s1N_ms5", "mNf_etaS_s1N", "mNf_etaS_s1N_ms3", "mNf_etaS_s1N_ms5",
++          # training seed 1 replicas (bench/run_trainseed_check.sh); skipped while missing
++          "mNf_eta_s1N_t1", "mNf_etaS_s1N_t1", "mNf_eta_s1N_ms5_t1", "mNf_etaS_s1N_ms5_t1"]
++MODELS = [m for m in MODELS if os.path.exists(os.path.join(ROOT, f"model/{m}_throughput_predictor.keras"))]
++LABELS = {"seed1": [1], "mean1-3": [1, 2, 3], "mean1-5": [1, 2, 3, 4, 5]}
++OUT = os.path.join(ROOT, "bench/data/multiseed")
++
++
++def main():
++    os.makedirs(OUT, exist_ok=True)
++    fac = facility.load_facilities_from_file(os.path.join(ROOT, "dataset/facilities_2_3.yaml"))
++    flow = facility.load_flow_pair_from_file(os.path.join(ROOT, "dataset/flows_2_3.yaml"))
++    rows, noise = [], []
++    for name in ("ga_train", "trainset"):
++        d = os.path.join(ROOT, "bench/data", name)
++        meta = json.load(open(os.path.join(d, "meta.json")))
++        r = pd.read_csv(os.path.join(d, "results.csv"))
++        r = r[(r.target_step == 1000) & (r.status == "ok") & r.rhcr_seed.between(1, 5)]
++        r = r.drop_duplicates(["layout_id", "num_agents", "rhcr_seed"])
++        T = r.pivot_table(index=["layout_id", "num_agents"], columns="rhcr_seed", values="throughput")
++        # label noise over all layouts with 5 seeds
++        full = T.dropna()
++        for n, g in full.groupby(level=1):
++            v = g.values
++            mu = v.mean(1)
++            rel = np.abs(v[:, 0] - mu) / np.maximum(mu, 1e-9)
++            low = (v < 0.5 * np.median(v, 1, keepdims=True)).any(1)
++            noise.append(dict(set=name, N=n, layouts=len(v), mean=mu.mean(), sd_median=np.median(v.std(1, ddof=1)),
++                              cv_median=np.median(v.std(1, ddof=1) / np.maximum(mu, 1e-9)),
++                              seed1_off_5pct=np.mean(rel > 0.05), seed1_off_10pct=np.mean(rel > 0.10),
++                              any_seed_half=np.mean(low)))
++        L = pd.read_csv(os.path.join(d, "layouts.csv"))
++        L = L[L.group_id.astype(str).str.contains(HOLDOUT, regex=True)]
++        L["set"] = np.where(L.group_id.str.contains("D_val"), "D", "GA")
++        infos = {row.layout_id: layout_info_of(row._asdict(), fac, flow, meta) for row in L.itertuples(index=False)}
++        ids = [i for i in L.layout_id if infos[i] is not None]
++        sets = L.set_index("layout_id").set
++        for n in (10, 30, 50):
++            lab = T.xs(n, level=1).reindex(ids)
++            preds = {m: pd.Series(predict((m, os.path.join(ROOT, S1), os.path.join(ROOT, f"model/{m}_throughput_predictor.keras")),
++                                          ids, [infos[i] for i in ids], os.path.join(d, "preds"), 1000, n), index=ids)
++                     for m in MODELS}
++            preds["RHCR_seed1"] = lab[1]
++            for sub in ("D", "GA"):
++                sid = [i for i in ids if sets[i] == sub]
++                for ln, seeds in LABELS.items():
++                    y = lab.loc[sid, seeds].mean(1)
++                    if ln == "seed1":
++                        pass
++                    for m, p in preds.items():
++                        yy = lab.loc[sid, [2, 3, 4, 5]].mean(1) if m == "RHCR_seed1" else y
++                        ok = yy.notna() & p.loc[sid].notna()
++                        a, b = p.loc[sid][ok].values, yy[ok].values
++                        k = max(1, int(round(0.1 * len(b))))
++                        top_true, top_pred = set(np.argsort(-b)[:k]), set(np.argsort(-a)[:k])
++                        rows.append(dict(model=m, label=ln if m != "RHCR_seed1" else "mean2-5", set=f"{name}:{sub}", N=n,
++                                         n=int(ok.sum()), tau=stats.kendalltau(a, b)[0], spearman=stats.spearmanr(a, b)[0],
++                                         mae=np.mean(np.abs(a - b)), bias=np.mean(a - b),
++                                         top10_prec=len(top_true & top_pred) / k))
++    M = pd.DataFrame(rows).drop_duplicates(["model", "label", "set", "N"])
++    M.to_csv(os.path.join(OUT, "holdout_metrics.csv"), index=False)
++    pd.DataFrame(noise).to_csv(os.path.join(OUT, "label_noise.csv"), index=False)
++    print(pd.DataFrame(noise).round(4).to_string())
++    for st in sorted(M.set.unique()):
++        print("==", st)
++        print(M[(M.set == st) & (M.label == "mean1-5") | (M.set == st) & (M.model == "RHCR_seed1")]
++              .pivot(index="model", columns="N", values="tau").round(3))
++
++
++if __name__ == "__main__":
++    main()
+--- /dev/null	2026-11-16 13:18:16.712015141 +0900
++++ bench/eval_multiseed_nscan.py	2026-11-23 11:57:37.031290629 +0900
+@@ -0,0 +1,59 @@
++"""Benchmark nscan (300 layouts, truth = mean of RHCR seeds 1-5, N = 10..60) for the
++1-seed vs multi-seed label models and their training-seed replicas. Same metrics as
++bench/analyze_nscan.py (tau, tau over GA layouts, MAE, bias); no plot.
++
++  python bench/eval_multiseed_nscan.py   -> bench/data/multiseed/nscan_metrics.csv
++"""
++import json, os, sys
++import numpy as np
++import pandas as pd
++from scipy import stats
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++sys.path.insert(0, ROOT)
++sys.path.insert(0, os.path.join(ROOT, "bench"))
++from analyze_nscan import truth_table, one_seed_tau  # noqa: E402
++from build_benchmark import build_layout_info, str_to_genes  # noqa: E402
++from eval_multiseed_holdout import MODELS, S1  # noqa: E402
++from eval_surrogate import predict  # noqa: E402
++import src.facility as facility  # noqa: E402
++
++
++def main():
++    bench = os.path.join(ROOT, "bench/data/nscan")
++    layouts = pd.read_csv(os.path.join(bench, "layouts.csv"), dtype=str)
++    meta = json.load(open(os.path.join(bench, "meta.json")))
++    fac = facility.load_facilities_from_file(meta["args"]["facilities"])
++    flow = facility.load_flow_pair_from_file(meta["args"]["flows"])
++    infos = [build_layout_info(fac, flow, str_to_genes(g)) for g in layouts.genes]
++    ids = list(layouts.layout_id)
++    source = layouts.set_index("layout_id").source
++    rows, ptau, P = [], [], {}
++    for n in (10, 20, 30, 40, 50, 60):
++        per_seed = truth_table(n, ["bench/data/v1", "bench/data/nscan"]).reindex(ids).dropna()
++        truth = per_seed.mean(axis=1)
++        g = source.reindex(truth.index).values == "G"
++        rows.append(dict(model="RHCR_1seed", N=n, n=len(truth), tau=one_seed_tau(per_seed), tau_G=one_seed_tau(per_seed[g])))
++        for m in MODELS:
++            spec = (m, os.path.join(ROOT, S1), os.path.join(ROOT, f"model/{m}_throughput_predictor.keras"))
++            p = pd.Series(predict(spec, ids, infos, os.path.join(bench, "preds"), 1000, n), index=ids).reindex(truth.index)
++            P[(m, n)] = p
++            rows.append(dict(model=m, N=n, n=len(truth), tau=stats.kendalltau(truth, p).statistic,
++                             tau_G=stats.kendalltau(truth[g], p[g]).statistic,
++                             mae=float(np.abs(p - truth).mean()), bias=float((p - truth).mean())))
++        # how far apart are the predictions of two models (tau between them, all 300 layouts)
++        for base in ("mNf_eta_s1N", "mNf_etaS_s1N"):
++            for a, b, kind in ((base, base + "_ms5", "labels 1 vs 5 seeds"), (base, base + "_t1", "training seed (1 seed)"),
++                               (base + "_ms5", base + "_ms5_t1", "training seed (5 seeds)"),
++                               (base + "_t1", base + "_ms5_t1", "labels 1 vs 5 seeds (t1)")):
++                if (a, n) in P and (b, n) in P:
++                    ptau.append(dict(base=base, a=a, b=b, kind=kind, N=n, tau=stats.kendalltau(P[(a, n)], P[(b, n)]).statistic))
++    pd.DataFrame(ptau).to_csv(os.path.join(ROOT, "bench/data/multiseed/pred_tau.csv"), index=False)
++    t = pd.DataFrame(rows)
++    os.makedirs(os.path.join(ROOT, "bench/data/multiseed"), exist_ok=True)
++    t.to_csv(os.path.join(ROOT, "bench/data/multiseed/nscan_metrics.csv"), index=False)
++    print(t.pivot(index="model", columns="N", values="tau").round(3))
++
++
++if __name__ == "__main__":
++    main()
+--- /dev/null	2026-11-16 13:18:16.712015141 +0900
++++ bench/run_trainseed_check.sh	2026-11-23 11:56:33.086148746 +0900
+@@ -0,0 +1,17 @@
++#!/bin/bash
++# Training-seed replicas (2026-11-23): are the differences between the 1-seed and
++# 5-seed label models larger than what another training seed gives? Same settings
++# as mNf_eta_s1N / mNf_etaS_s1N and their _ms5, with train_stage2_multiN.py --seed 1.
++#   nohup bash bench/run_trainseed_check.sh > bench/data/multiseed/trainseed.log 2>&1 &
++cd /home/suzlab/search/GA_python
++P=/home/suzlab/miniconda3/bin/python
++export CUDA_VISIBLE_DEVICES=""
++S2="$P train/train_stage2_multiN.py --data bench/data/ga_train bench/data/trainset --agents 10 30 50 --film --epochs 40
++    --target eta --heatmap_model model/s1N_heatmap_predictor.keras
++    --init_from_model model/eta_huber_ft_throughput_predictor.keras --seed 1"
++$S2 --rhcr_seeds 1 --name mNf_eta_s1N_t1 > train/runs/mNf_eta_s1N_t1.log 2>&1 &
++$S2 --rhcr_seeds 1 --eta_link sigmoid --name mNf_etaS_s1N_t1 > train/runs/mNf_etaS_s1N_t1.log 2>&1 &
++$S2 --rhcr_seeds 1 2 3 4 5 --name mNf_eta_s1N_ms5_t1 > train/runs/mNf_eta_s1N_ms5_t1.log 2>&1 &
++$S2 --rhcr_seeds 1 2 3 4 5 --eta_link sigmoid --name mNf_etaS_s1N_ms5_t1 > train/runs/mNf_etaS_s1N_ms5_t1.log 2>&1 &
++wait
++echo "$(date '+%F %T') trained"
+--- /dev/null	2026-11-16 13:18:16.712015141 +0900
++++ bench/data/multiseed/report/build_multiseed_report.py	2026-11-23 11:57:28.086271824 +0900
+@@ -0,0 +1,24 @@
++"""Build the multi-seed label report: template.html + CSVs of bench/data/multiseed.
++
++  python bench/data/multiseed/report/build_multiseed_report.py [out.html]
++"""
++import json, os, sys
++import pandas as pd
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++D = os.path.dirname(HERE)
++ho = pd.read_csv(os.path.join(D, "holdout_metrics.csv"))
++ho = ho[ho.n > 0]
++ns = pd.read_csv(os.path.join(D, "nscan_metrics.csv"))
++out = {
++    "shift": pd.read_csv(os.path.join(D, "label_shift.csv")).round(3).to_dict("records"),
++    "noise": pd.read_csv(os.path.join(D, "label_noise.csv")).round(4).to_dict("records"),
++    "holdout": ho[["model", "label", "set", "N", "n", "tau", "mae", "bias", "top10_prec"]].round(4).to_dict("records"),
++    "nscan": ns.round(4).where(ns.notna(), None).to_dict("records"),
++}
++pt = os.path.join(D, "pred_tau.csv")
++out["pred_tau"] = pd.read_csv(pt).round(4).to_dict("records") if os.path.exists(pt) else []
++html = open(os.path.join(HERE, "template.html"), encoding="utf-8").read().replace("__DATA__", json.dumps(out, separators=(",", ":")))
++dst = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "index.html")
++open(dst, "w", encoding="utf-8").write(html)
++print(dst, len(html))

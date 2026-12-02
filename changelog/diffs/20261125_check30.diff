@@ -1,0 +1,139 @@
+--- changelog/orig_20261125/time_same_condition.py	2026-11-25 12:34:06.488172675 +0900
++++ bench/time_same_condition.py	2026-11-25 12:34:39.142082804 +0900
+@@ -257,8 +257,93 @@
+         print(by.pivot(index="N", columns="variant", values="hours"))
+ 
+ 
++def full_dir(rid):
++    return os.path.join(OUT, f"full_{rid}")
++
++
++def full_plan(a):
++    """every unique evaluation of one run (no sampling) -> bench/data/timing/full_<run>/chunks"""
++    pl = json.load(open(os.path.join(OUT, "plan.json")))["runs"][a.run]
++    solver = "PBS" if pl["variant"] == "RHCR" else "ASTAR"
++    D = full_dir(a.run)
++    os.makedirs(os.path.join(D, "chunks"), exist_ok=True)
++    cache = json.load(open(os.path.join(ROOT, pl["dir"], "fitness_cache.json")))
++    items = [(k, r) for k, r in cache.items() if k.split(":")[1] == "1000"]
++    random.Random(0).shuffle(items)
++    chunks, cur, est = [], [], 0.0
++    for k, r in items:
++        cur.append({"run": a.run, "N": pl["N"], "solver": solver, "stratum": "V" if r else "U",
++                    "genes": [int(x) for x in k.split(":")[-1].split(",")],
++                    "rt": r["total_runtime"] if r else None, "cached": r["completed_tasks"] if r else None})
++        est += (r["total_runtime"] * 0.8 + 0.2) if r else 60.0
++        if est >= CHUNK_SECONDS:
++            chunks.append(cur)
++            cur, est = [], 0.0
++    if cur:
++        chunks.append(cur)
++    for i, c in enumerate(chunks):
++        json.dump(c, open(os.path.join(D, "chunks", f"c{i:04d}.json"), "w"))
++    json.dump({"run": a.run, "n_items": len(items), "n_chunks": len(chunks)}, open(os.path.join(D, "plan.json"), "w"))
++    print(f"{a.run}: {len(items)} evaluations in {len(chunks)} chunks")
++
++
++def full_run(a):
++    """replay every chunk of full_plan, one single-threaded process per CPU in a.cpus"""
++    D = full_dir(a.run)
++    n = json.load(open(os.path.join(D, "plan.json")))["n_chunks"]
++    os.makedirs(os.path.join(D, "replay"), exist_ok=True)
++    cpus = queue.Queue()
++    for c in [int(x) for x in a.cpus.split(",")]:
++        cpus.put(c)
++    env = {**os.environ, **ENV1}
++
++    def one(i):
++        src, out = os.path.join(D, "chunks", f"c{i:04d}.json"), os.path.join(D, "replay", f"c{i:04d}.jsonl")
++        if os.path.exists(out) and sum(1 for _ in open(out)) == len(json.load(open(src))):
++            return
++        cpu = cpus.get()
++        try:
++            subprocess.call(["taskset", "-c", str(cpu), P, os.path.abspath(__file__), "worker", "--chunk", src,
++                             "--out", out, "--tmp", os.path.join(RES, "tmp_replay")], cwd=ROOT, env=env)
++        finally:
++            cpus.put(cpu)
++        if i % 50 == 0:
++            print(f"{time.strftime('%F %T')} chunk {i}/{n}", flush=True)
++
++    with ThreadPoolExecutor(cpus.qsize()) as ex:
++        list(ex.map(one, range(n)))
++    print(f"{time.strftime('%F %T')} all done", flush=True)
++
++
++def full_check(a):
++    """sum of every measured evaluation vs the sample estimate in summary.csv"""
++    import pandas as pd
++    D = full_dir(a.run)
++    rep = pd.concat([pd.read_json(p, lines=True) for p in sorted(glob.glob(os.path.join(D, "replay", "*.jsonl")))])
++    pl = json.load(open(os.path.join(D, "plan.json")))
++    est = pd.read_csv(os.path.join(OUT, "summary.csv")).set_index("run").loc[a.run]
++    v = rep[rep.stratum == "V"]
++    res = {"run": a.run, "n_evals": pl["n_items"], "n_measured": len(rep), "same_result": float((v.got == v.cached).mean()),
++           "measured_eval_hours": rep.wall.sum() / 3600, "measured_valid_hours": v.wall.sum() / 3600,
++           "measured_none_hours": rep[rep.stratum == "U"].wall.sum() / 3600, "wall_per_rt_all": v.wall.sum() / v.rt.sum(),
++           "estimated_eval_hours": est.eval_hours, "estimated_lo": est.eval_hours_lo, "estimated_hi": est.eval_hours_hi}
++    res["error_pct"] = 100 * (res["estimated_eval_hours"] / res["measured_eval_hours"] - 1)
++    ga = os.path.join(OUT, "ga_runs.csv")
++    if a.ga_name and os.path.exists(ga):
++        g = pd.read_csv(ga)
++        g = g[(g.name == a.ga_name) & (g.returncode == 0)]
++        if len(g):
++            res["full_run_hours"] = g.seconds.iloc[-1] / 3600
++            res["estimated_hours_with_overhead"] = est.hours
++            res["full_run_error_pct"] = 100 * (est.hours / res["full_run_hours"] - 1)
++    json.dump(res, open(os.path.join(D, "check.json"), "w"), indent=1)
++    for k, x in res.items():
++        print(f"{k:32s} {x}")
++
++
+ if __name__ == "__main__":
+     ap = argparse.ArgumentParser()
++    sub_full = [("full_plan", full_plan), ("full_run", full_run), ("full_check", full_check)]
+     sp = ap.add_subparsers(dest="cmd", required=True)
+     sp.add_parser("plan").set_defaults(f=plan)
+     sp.add_parser("run").set_defaults(f=run)
+@@ -268,5 +353,11 @@
+     w.add_argument("--out")
+     w.add_argument("--tmp")
+     w.set_defaults(f=worker)
++    for name, fn in sub_full:  # verification of one run: every evaluation replayed (2026-11-25)
++        q = sp.add_parser(name)
++        q.add_argument("--run", default="RHCR_a30_s1")
++        q.add_argument("--cpus", default="3,4,5,6,7,8,9,10,11,12,13")
++        q.add_argument("--ga_name", default="check_rhcr_a30_s1")
++        q.set_defaults(f=fn)
+     a = ap.parse_args()
+     a.f(a)
+--- /dev/null	2026-11-16 13:18:16.712015141 +0900
++++ bench/run_check30.sh	2026-11-25 12:34:39.144082799 +0900
+@@ -0,0 +1,28 @@
++#!/bin/bash
++# Check of the same-condition time estimate at 30 agents (2026-11-25, user request), see
++# bench/time_same_condition.py. Estimate for RHCR GA a30 s1: 87.9 h on one core (240 replays).
++#   (1) every one of its 43,881 unique evaluations replayed on CPUs 3-13 (11 single-threaded
++#       processes) -> bench/data/timing/full_RHCR_a30_s1/, compared by full_check
++#   (2) the whole GA run again on CPU 2 with 1 worker (result_timing/check_rhcr_a30_s1,
++#       ~88 h; same seed -> same search as result_timing/rhcr_a30_s1)
++# Usage: nohup bash bench/run_check30.sh > result_timing/run_check30.log 2>&1 &
++cd "$(dirname "$0")/.."
++P=/home/suzlab/miniconda3/bin/python
++T=bench/time_same_condition.py
++export CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1
++d=result_timing/check_rhcr_a30_s1
++(
++  t0=$(date +%s); s0=$(date '+%F %T'); mkdir -p $d
++  taskset -c 2 $P run_ga.py --pop_size 100 --generations 500 --metric throughput --solver PBS --num_agents 30 --seed 1 \
++    --num_workers 1 --output_dir $d --cache_file $d/fitness_cache.json > $d.log 2>&1
++  rc=$?; t1=$(date +%s)
++  echo "check,check_rhcr_a30_s1,2,$s0,$(date '+%F %T'),$((t1 - t0)),$rc" >> bench/data/timing/ga_runs.csv
++  echo "full GA run done $(date '+%F %T') rc=$rc $((t1 - t0)) s"
++) &
++echo "replay all evaluations $(date '+%F %T')"
++$P $T full_plan --run RHCR_a30_s1
++$P $T full_run --run RHCR_a30_s1 --cpus 3,4,5,6,7,8,9,10,11,12,13
++$P $T full_check --run RHCR_a30_s1 2>&1 | grep -v -iE "tensorflow|protobuf"
++wait
++$P $T full_check --run RHCR_a30_s1 2>&1 | grep -v -iE "tensorflow|protobuf"
++echo "done $(date '+%F %T')"

@@ -1,0 +1,142 @@
+--- changelog/orig_20261110/plot_s1N_report.py	2026-11-10 16:15:40.037903933 +0900
++++ bench/plot_s1N_report.py	2026-11-10 16:29:03.259642844 +0900
+@@ -11,6 +11,10 @@
+   fig5_rhcr_ga.png       surrogate GA vs the GA that uses RHCR itself as the fitness
+                          (final quality, quality vs wall-clock time, overfitting to
+                          the RHCR seed of the fitness)
++  fig6_gen_pred_vs_rhcr.png  per generation: the surrogate's prediction vs its RHCR
++                         re-evaluation, the RHCR GA's own fitness, wall-clock time
++  fig7_rhcr_ga50_partial.png  50 agents while the RHCR GA is still running: RHCR
++                         re-evaluation of both GAs' best layouts so far
+ 
+ Usage: python bench/plot_s1N_report.py [--out_dir bench/data/eta/s1N_report]
+ """
+@@ -337,7 +341,7 @@
+     """per generation: the surrogate GA's prediction vs its RHCR re-evaluation, the RHCR GA's own fitness,
+     and the wall-clock time of both GAs"""
+     tm = step4_truth().mean()
+-    rhcr = {10: "RHCR_10", 30: "RHCR"}
++    rhcr = {10: "RHCR_10", 30: "RHCR", 50: "RHCR_50"}
+     fig, axes = plt.subplots(3, 3, figsize=(14, 10.5), gridspec_kw={"height_ratios": [2.2, 1, 1.3]})
+     end_label = lambda ax, ends, fmt, x=505: [ax.annotate(fmt(y), (x, yp), fontsize=8.5, color=INK2, va="center")
+                                               for y, yp in spread(ax, ends)]
+@@ -348,6 +352,7 @@
+         style(axt, grid="both")
+         axg.axhline(0, color=INK2, lw=1)
+         ends, tends = [], []
++        partial = None  # last generation of a GA that is still running
+         series = [(f"mNfes_{n}", ORANGE, "提案（CNN）")] + ([(rhcr[n], BLUE, "RHCR の GA")] if n in rhcr else [])
+         for v, color, label in series:
+             runs = read_runs([v])
+@@ -357,11 +362,18 @@
+                                              axis=1).sort_index().mean(axis=1)
+             seen, hours = per_seed("pred_throughput"), per_seed("time_seconds") / 3600
+             is_cnn = v.startswith("mNfes")
++            if seen.index[-1] < 499:
++                # still running: label the line where it stops, not at the right edge
++                partial = int(seen.index[-1])
++                ax.annotate(f"{seen.iloc[-1]:.3f}", (partial + 6, seen.iloc[-1]), fontsize=8.5, color=INK2, va="bottom")
++                axt.annotate(f"{hours.iloc[-1]:.1f} h（{partial}世代）", (partial + 6, hours.iloc[-1]), fontsize=8.5,
++                             color=INK2, va="center")
+             ax.plot(seen.index, seen.values, color=color, lw=1.4 if is_cnn else 2.0, ls="--" if is_cnn else "-",
+                     label=f"{label}：GA が見ていた値（{'CNN の予測' if is_cnn else 'RHCR 1回'}）")
+-            ends.append(seen.iloc[-1])
+             axt.plot(hours.index, hours.values, color=color, lw=2, label=label)
+-            tends.append(hours.iloc[-1])
++            if seen.index[-1] >= 499:
++                ends.append(seen.iloc[-1])
++                tends.append(hours.iloc[-1])
+             if is_cnn:
+                 d = trajectories(v, n, tm)
+                 m = d.groupby("gen").true.agg(["mean", "min", "max"])
+@@ -379,7 +391,8 @@
+         for a in (ax, axg, axt):
+             a.set_xlim(-10, 555)
+             a.set_xticks([0, 100, 200, 300, 400, 500])
+-        title(ax, f"{n}台" + ("（RHCR の GA はなし）" if n not in rhcr else ""))
++        title(ax, f"{n}台" + ("（RHCR の GA はなし）" if n not in rhcr else
++                               f"（RHCR の GA は途中：{partial}世代、シード1のみ）" if partial else ""))
+         title(axt, f"{n}台：経過時間")
+         axt.set_xlabel("世代", color=INK2, fontsize=9)
+         if j == 0:
+@@ -402,6 +415,62 @@
+     plt.close(fig)
+ 
+ 
++def fig7(plt, out_dir):
++    """50 agents, RHCR GA still running: RHCR re-evaluation (seeds 1-5) of both GAs' best layouts at the
++    checkpoints reached so far, against the generation and against the wall-clock time"""
++    n, v_rhcr, v_cnn = 50, "RHCR_50", "mNfes_50"
++    tm = step4_truth().mean()
++    runs = read_runs([v_rhcr])
++    if not runs:
++        return
++    log = next(iter(runs.values()))
++    last = int(log.generation.iloc[-1])
++    dr, dc = trajectories(v_rhcr, n, tm), trajectories(v_cnn, n, tm)
++    fig, axes = plt.subplots(1, 2, figsize=(13, 4.8))
++    ax = axes[0]
++    style(ax, grid="both")
++    ax.plot(log.generation, log.pred_throughput, color=BLUE, lw=1.4, alpha=0.55,
++            label="RHCR の GA：GA が見ていた値（RHCR 1回）")
++    ax.plot(dr.gen, dr.true, color=BLUE, lw=2.2, marker="o", ms=6, markeredgecolor=SURFACE,
++            label="RHCR の GA：RHCR で評価し直した値（シード1〜5）")
++    mc = dc.groupby("gen").true.agg(["mean", "min", "max"])
++    ax.fill_between(mc.index, mc["min"], mc["max"], color=ORANGE, alpha=0.12, lw=0)
++    ax.plot(mc.index, mc["mean"], color=ORANGE, lw=2.2, marker="o", ms=6, markeredgecolor=SURFACE,
++            label="提案：RHCR で評価し直した値（GA のシード5本の平均）")
++    for x, y, c in ((dr.gen.iloc[-1], dr.true.iloc[-1], BLUE), (mc.index[-1], mc["mean"].iloc[-1], ORANGE)):
++        ax.annotate(f"{y:.3f}", (x + 8, y), fontsize=8.5, color=INK2, va="center")
++    ax.axvline(last, color=AXIS, lw=1, ls=":")
++    ax.text(last + 4, ax.get_ylim()[1], f"いま {last}世代", fontsize=8, color=INK2, va="top")
++    ax.set_xlim(-10, 560)
++    ax.set_xticks([0, 100, 200, 300, 400, 500])
++    ax.set_xlabel("世代", color=INK2, fontsize=9)
++    ax.set_ylabel("最良レイアウトのスループット（50台）", color=INK2, fontsize=9)
++    title(ax, "世代ごとの最良レイアウト")
++    ax.legend(fontsize=8, frameon=False, labelcolor=INK2, loc="lower right")
++    ax = axes[1]
++    style(ax, grid="both")
++    ax.plot(dr.hours, dr.true, color=BLUE, lw=2.2, marker="o", ms=6, markeredgecolor=SURFACE, label="RHCR の GA（GA のシード1）")
++    mh = dc.groupby("gen")[["hours", "true"]].mean()
++    ax.plot(mh.hours, mh.true, color=ORANGE, lw=2.2, marker="o", ms=6, markeredgecolor=SURFACE, label="提案（GA のシード5本の平均）")
++    for (x, y) in ((dr.hours.iloc[-1], dr.true.iloc[-1]), (mh.hours.iloc[-1], mh.true.iloc[-1])):
++        ax.annotate(f"{y:.3f}\n{x:.1f} h" if x >= 2 else f"{y:.3f}\n{x:.2f} h", (x * 1.12, y), fontsize=8.5,
++                    color=INK2, va="center")
++    ax.set_xscale("log")
++    ticks = [0.01, 0.03, 0.1, 0.3, 1, 3, 10, 30]
++    ax.set_xticks(ticks)
++    ax.set_xticklabels([f"{t:g}" for t in ticks])
++    ax.set_xlim(0.006, 80)
++    ax.minorticks_off()
++    ax.set_xlabel("経過時間（時間、対数）", color=INK2, fontsize=9)
++    title(ax, "時間あたりの解の質（RHCR で評価し直した値）")
++    ax.legend(fontsize=8, frameon=False, labelcolor=INK2, loc="lower right")
++    fig.suptitle(f"50台の途中経過：RHCR の GA は {last}世代まで（{log.time_seconds.iloc[-1] / 3600:.1f} 時間、GA のシード1、25並列）",
++                 fontsize=11.5, color=INK, x=0.01, ha="left")
++    fig.tight_layout(rect=(0, 0, 1, 0.94))
++    fig.savefig(os.path.join(out_dir, "fig7_rhcr_ga50_partial.png"), dpi=150)
++    plt.close(fig)
++
++
+ def spread(ax, ys, frac=0.045):
+     """end-of-line label positions pushed apart so they do not overlap: [(value, y position)]"""
+     lo, hi = ax.get_ylim()
+@@ -414,7 +483,7 @@
+ def main():
+     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+     parser.add_argument("--out_dir", default=os.path.join(PROJECT_ROOT, "bench/data/eta/s1N_report"))
+-    parser.add_argument("--figs", nargs="+", type=int, default=[1, 2, 3, 4, 5, 6])
++    parser.add_argument("--figs", nargs="+", type=int, default=[1, 2, 3, 4, 5, 6, 7])
+     args = parser.parse_args()
+     os.makedirs(args.out_dir, exist_ok=True)
+     import matplotlib
+@@ -423,7 +492,7 @@
+     plt.rcParams["font.family"] = "Noto Sans CJK JP"
+     plt.rcParams["figure.facecolor"] = SURFACE
+     for k in args.figs:
+-        {1: fig1, 2: fig2, 3: fig3, 4: fig4, 5: fig5, 6: fig6}[k](plt, args.out_dir)
++        {1: fig1, 2: fig2, 3: fig3, 4: fig4, 5: fig5, 6: fig6, 7: fig7}[k](plt, args.out_dir)
+         print(f"fig{k} done")
+ 
+ 

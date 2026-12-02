@@ -1,0 +1,739 @@
+--- changelog/orig_20261123/analyze_step4.py	2026-11-23 16:31:32.353414577 +0900
++++ bench/analyze_step4.py	2026-11-23 16:43:21.926537792 +0900
+@@ -86,6 +86,10 @@
+     "mNfesS_20": "result_multiN/mNfesS_a20_s*",
+     "mNfesS_40": "result_multiN/mNfesS_a40_s*",
+     "mNfesS_60": "result_multiN/mNfesS_a60_s*",
++    # Same sigmoid model at the trained fleet sizes (2026-11-23, for the A* GA comparison)
++    "mNfesS_10": "result_multiN/mNfesS_a10_s*",
++    "mNfesS_30": "result_multiN/mNfesS_a30_s*",
++    "mNfesS_50": "result_multiN/mNfesS_a50_s*",
+     # Multi-N objective (option 2, bench/run_multiN_mix_ga.sh): mN2_film scored at
+     # 10/30/50 agents, mean or worst case of pred_N / ref_N
+     "mix_mean": "result_multiN/mix_mean_s*",
+@@ -112,6 +116,14 @@
+     "RHCR_20": "result_rhcr_ga/rhcr_a20_s*",
+     "RHCR_40": "result_rhcr_ga/rhcr_a40_s*",
+     "RHCR_60": "result_rhcr_ga/rhcr_a60_s*",
++    # GA with independent A* as the fitness (RHCR --solver ASTAR: every agent follows its own
++    # shortest path, collisions ignored), same GA settings, GA seeds 1-5 (bench/run_astar_ga.sh, 2026-11-23)
++    "ASTAR_10": "result_astar_ga/astar_a10_s*",
++    "ASTAR_30": "result_astar_ga/astar_a30_s*",
++    "ASTAR_50": "result_astar_ga/astar_a50_s*",
++    "ASTAR_20": "result_astar_ga/astar_a20_s*",
++    "ASTAR_40": "result_astar_ga/astar_a40_s*",
++    "ASTAR_60": "result_astar_ga/astar_a60_s*",
+ }
+ CHECKPOINTS = [10, 25, 50, 100, 200, 300, 400, 499]
+ 
+--- changelog/orig_20261123/analyze_204060.py	2026-11-23 16:31:32.353414577 +0900
++++ bench/analyze_204060.py	2026-11-23 16:31:42.263408327 +0900
+@@ -4,9 +4,11 @@
+ Inputs
+   result_multiN/{mNfes,mNfesS}_a{N}_s1-5   surrogate GA runs (AGENTS="20 40 60" bench/run_multiN_ga.sh)
+   result_rhcr_ga/rhcr_a{N}_s*              RHCR GA (20: seeds 1-3; 40, 60: seed 1; stopped 2026-11-14 10:00)
++  result_astar_ga/astar_a{N}_s1-5          GA with independent A* (collisions ignored) as the fitness
+   bench/data/step4n/a{N}/results.csv       RHCR truth (seeds 1-5) of the surrogate GA checkpoint bests
+                                            and of the neighbouring-N mNfes finals
+   bench/data/step4n/a{N}_rhcr/results.csv  same for the RHCR GA checkpoint bests
++  bench/data/step4n/a{N}_astar/results.csv same for the A* GA checkpoint bests
+ 
+ Outputs (bench/data/step4n/)
+   summary_204060.csv  per N, variant, generation: true mean over GA seeds (failed run = 0),
+@@ -34,13 +36,15 @@
+     "mNfes": ("result_multiN/mNfes_a{N}_s*", "予測（提案）", "#eb6834"),
+     "mNfesS": ("result_multiN/mNfesS_a{N}_s*", "予測（シグモイド出力）", "#7a4fc9"),
+     "RHCR": ("result_rhcr_ga/rhcr_a{N}_s*", "RHCR を評価に使う GA", "#2a78d6"),
++    # independent A* (collisions ignored) as the fitness, bench/run_astar_ga.sh (2026-11-23)
++    "ASTAR": ("result_astar_ga/astar_a{N}_s*", "A* を評価に使う GA", "#1baf7a"),
+ }
+ 
+ 
+ def truth(n):
+     """layout_id x rhcr_seed throughput at n agents; a failed run counts as 0"""
+     frames = []
+-    for d in (f"a{n}", f"a{n}_rhcr"):
++    for d in (f"a{n}", f"a{n}_rhcr", f"a{n}_astar"):
+         p = os.path.join(OUT, d, "results.csv")
+         if os.path.exists(p):
+             frames.append(pd.read_csv(p, dtype={"layout_id": str}))
+--- /dev/null	2026-11-16 13:18:16.712015141 +0900
++++ bench/run_astar_ga.sh	2026-11-23 16:31:56.852398665 +0900
+@@ -0,0 +1,38 @@
++#!/bin/bash
++# GA with independent A* as the fitness (2026-11-23): the same GA as the surrogate GAs
++# and the RHCR GA (pop 100, 500 generations, random mutation, GA seeds 1-5), each layout
++# scored by one RHCR run with --solver ASTAR (every agent follows its own shortest path,
++# collisions ignored), 1000 steps, RHCR seed 0 = 1. The fitness cache is per run.
++# After the GAs: true throughput (PBS, RHCR seeds 1-5, 1000 steps) of the checkpoint bests
++# in bench/data/step4n/a{N}_astar, then bench/analyze_204060.py (A* vs RHCR GA vs mNfes / mNfesS).
++# Usage: nohup bash bench/run_astar_ga.sh > result_astar_ga/pipeline.log 2>&1 &
++#   AGENTS (env): fleet sizes (default "20 40 60"); workers per run 20:1, 40:2, 60:3 (A* time grows with N)
++cd "$(dirname "$0")/.."
++P=/home/suzlab/miniconda3/bin/python
++OUT=result_astar_ga
++AGENTS=${AGENTS:-"20 40 60"}
++declare -A W=([10]=1 [20]=1 [30]=2 [40]=2 [50]=3 [60]=3)
++mkdir -p $OUT
++echo "start $(date '+%F %T')"
++for N in $AGENTS; do
++  for s in 1 2 3 4 5; do
++    d=$OUT/astar_a${N}_s$s
++    mkdir -p $d
++    CUDA_VISIBLE_DEVICES="" $P run_ga.py --pop_size 100 --generations 500 --solver ASTAR --metric throughput \
++      --num_agents $N --seed $s --num_workers ${W[$N]} --cache_file $d/fitness_cache.json --output_dir $d > $d.log 2>&1 &
++  done
++done
++wait
++echo "GAs done $(date '+%F %T')"
++
++for N in $AGENTS; do
++  D=bench/data/step4n/a${N}_astar
++  CUDA_VISIBLE_DEVICES="" $P bench/analyze_step4.py layouts --out_dir $D --variants ASTAR_$N \
++    --checkpoints 10 25 50 75 100 125 150 200 250 300 400 499 2>&1 | grep -v -iE "tensorflow|protobuf"
++  CUDA_VISIBLE_DEVICES="" timeout 3h $P bench/build_benchmark.py evaluate --out_dir $D --agents $N --workers 26 > $D/evaluate.log 2>&1
++  tail -n 1 $D/evaluate.log
++done
++
++$P bench/analyze_204060.py > bench/data/step4n/analyze_204060.log 2>&1
++tail -n 2 bench/data/step4n/analyze_204060.log
++echo "done $(date '+%F %T')"
+--- /dev/null	2026-11-16 13:18:16.712015141 +0900
++++ bench/run_103050_queue.sh	2026-11-23 16:43:29.513525427 +0900
+@@ -0,0 +1,25 @@
++#!/bin/bash
++# 10/30/50-agent part of the A* GA comparison (2026-11-23, user request). Runs after the
++# 20/40/60 A* pipeline (bench/run_astar_ga.sh) so that the GAs do not share CPUs (the
++# elapsed time is part of the comparison):
++#   1. sigmoid proposal GA (mNf_etaS_s1N + s1N, = mNfesS) at 10/30/50, GA seeds 1-5,
++#      then its true throughput in bench/data/step4n/a{N}_sig (PBS, RHCR seeds 1-5, 1000 steps)
++#   2. A* GA at 10/30/50 (AGENTS="10 30 50" bench/run_astar_ga.sh)
++# RHCR GA and mNfes at 10/30/50 are already evaluated in bench/data/step4/results.csv.
++# Usage: nohup bash bench/run_103050_queue.sh > result_astar_ga/queue_103050.log 2>&1 &
++cd "$(dirname "$0")/.."
++P=/home/suzlab/miniconda3/bin/python
++echo "waiting for the 20/40/60 A* pipeline $(date '+%F %T')"
++while pgrep -f "bash bench/run_astar_[g]a.sh" >/dev/null; do sleep 60; done
++echo "sigmoid GA 10/30/50 start $(date '+%F %T')"
++AGENTS="10 30 50" bash bench/run_multiN_ga.sh mNf_etaS_s1N mNfesS s1N
++for N in 10 30 50; do
++  D=bench/data/step4n/a${N}_sig
++  CUDA_VISIBLE_DEVICES="" $P bench/analyze_step4.py layouts --out_dir $D --variants mNfesS_$N 2>&1 | grep -v -iE "tensorflow|protobuf"
++  CUDA_VISIBLE_DEVICES="" timeout 3h $P bench/build_benchmark.py evaluate --out_dir $D --agents $N --workers 26 > $D/evaluate.log 2>&1
++  tail -n 1 $D/evaluate.log
++done
++echo "A* GA 10/30/50 start $(date '+%F %T')"
++AGENTS="10 30 50" bash bench/run_astar_ga.sh > result_astar_ga/pipeline_103050.log 2>&1
++tail -n 3 result_astar_ga/pipeline_103050.log
++echo "done $(date '+%F %T')"
+--- /dev/null	2026-11-16 13:18:16.712015141 +0900
++++ bench/analyze_astar.py	2026-11-24 06:57:39.672794131 +0900
+@@ -0,0 +1,150 @@
++"""GA with independent A* as the fitness vs GA with RHCR as the fitness vs the sigmoid
++surrogate GA (mNfesS), at 10-60 agents (2026-11-23).
++
++A* = RHCR --solver ASTAR: every agent follows its own shortest path and collisions are
++ignored, so the A* fitness is a congestion-free throughput.
++
++Inputs (true throughput = PBS, RHCR seeds 1-5, 1000 steps, at the GA's target N; a failed run = 0)
++  10/30/50: bench/data/step4/results.csv (RHCR GA, mNfes), bench/data/step4n/a{N}_sig, a{N}_astar
++  20/40/60: bench/data/step4n/a{N}, a{N}_rhcr, a{N}_astar
++  GA logs: result_astar_ga/astar_a{N}_s*, result_rhcr_ga/rhcr_a{N}_s* (30: result/out_pbs100_a30_seed*),
++           result_multiN/mNfesS_a{N}_s*, result_multiN/mNfes_a{N}_s*
++
++Outputs (bench/data/astar/)
++  curve.csv  per N, variant, generation: mean truth over GA seeds, min, GA fitness, elapsed hours
++  final.csv  per N, variant: final generation, truth per GA seed, mean, Welch p vs the sigmoid GA
++  per_seed.csv  final truth of every GA run, with the mean Induct-Eject BFS distance d of the
++                final layout, the free-flow bound N / d (what A* sees, roughly) and eta = truth / (N / d)
++  layouts.json  cells of the GA seed-1 final layouts (for the report)
++
++Usage: python bench/analyze_astar.py
++"""
++
++import glob
++import os
++import re
++
++import numpy as np
++import pandas as pd
++from scipy import stats
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++OUT = os.path.join(ROOT, "bench/data/astar")
++NS = (10, 20, 30, 40, 50, 60)
++# variant -> (run dir pattern, layout_id prefix); {N} is the fleet size
++VARIANTS = {
++    "ASTAR": ("result_astar_ga/astar_a{N}_s*", "ASTAR_{N}"),
++    "RHCR": ("result_rhcr_ga/rhcr_a{N}_s*", "RHCR_{N}"),
++    "mNfesS": ("result_multiN/mNfesS_a{N}_s*", "mNfesS_{N}"),
++    "mNfes": ("result_multiN/mNfes_a{N}_s*", "mNfes_{N}"),
++}
++
++
++def pattern(variant, n):
++    if variant == "RHCR" and n == 30:  # the original 30-agent RHCR GA runs (GA seeds 0-5)
++        return "result/out_pbs100_a30_seed*", "RHCR"
++    p, pre = VARIANTS[variant]
++    return p.format(N=n), pre.format(N=n)
++
++
++def truth(n):
++    """layout_id -> mean throughput over RHCR seeds 1-5 at n agents (a failed run = 0)"""
++    dirs = ["step4"] if n in (10, 30, 50) else []
++    dirs += [f"step4n/a{n}", f"step4n/a{n}_rhcr", f"step4n/a{n}_sig", f"step4n/a{n}_astar"]
++    frames = []
++    for d in dirs:
++        p = os.path.join(ROOT, "bench/data", d, "results.csv")
++        if os.path.exists(p):
++            frames.append(pd.read_csv(p, dtype={"layout_id": str}))
++    r = pd.concat(frames)
++    r = r[(r.num_agents == n) & (r.solver == "PBS") & (r.target_step == 1000) & r.rhcr_seed.isin([1, 2, 3, 4, 5])].copy()
++    r.loc[r.status != "ok", "throughput"] = 0.0
++    r = r.drop_duplicates(["layout_id", "rhcr_seed"], keep="last")
++    t = r.pivot_table(index="layout_id", columns="rhcr_seed", values="throughput", aggfunc="mean")
++    return t[t.notna().sum(axis=1) == 5]
++
++
++def runs(variant, n):
++    pat, pre = pattern(variant, n)
++    out = {}
++    for d in sorted(glob.glob(os.path.join(ROOT, pat))):
++        log = os.path.join(d, "evolution_log.csv")
++        m = re.search(r"_s(?:eed)?(\d+)$", d)
++        if os.path.isdir(d) and m and os.path.exists(log):
++            out[int(m.group(1))] = pd.read_csv(log)
++    return out, pre
++
++
++def layout_features(genes_str):
++    """(features, cells) of a GA layout: mean Induct-Eject BFS distance and the drawn cells"""
++    import sys
++    sys.path.insert(0, ROOT)
++    from bench.build_benchmark import build_layout_info, str_to_genes
++    from src import facility
++    from src.flow_cost import flow_costs, station_cells
++    if not hasattr(layout_features, "fac"):
++        layout_features.fac = facility.load_facilities_from_file(os.path.join(ROOT, "dataset/facilities_2_3.yaml"))
++        layout_features.flow = facility.load_flow_pair_from_file(os.path.join(ROOT, "dataset/flows_2_3.yaml"))
++    info = build_layout_info(layout_features.fac, layout_features.flow, str_to_genes(genes_str))
++    c = flow_costs(info)
++    ind, ej = station_cells(info)
++    cells = {"size": list(info["grid_size"]), "obstacles": sorted(map(list, info["obstacles"])),
++             "inducts": [list(x) for x in ind], "ejects": [list(x) for x in ej]}
++    return {"d": c["uniform_sp"], "n_inducts": c["n_inducts"], "n_ejects": c["n_ejects"]}, cells
++
++
++def main():
++    os.makedirs(OUT, exist_ok=True)
++    curve, final, per_seed, layouts = [], [], [], {}
++    for n in NS:
++        t = truth(n).mean(axis=1)
++        last = {}
++        for v in VARIANTS:
++            rs, pre = runs(v, n)
++            if not rs:
++                continue
++            gens = sorted(set.intersection(*[set(df.generation) for df in rs.values()]))
++            for g in gens:
++                ids = {s: f"{pre}_s{s}_g{g}" for s in rs}
++                if not all(i in t.index for i in ids.values()):
++                    continue
++                vals = np.array([t[i] for i in ids.values()])
++                curve.append({"N": n, "variant": v, "generation": g, "n_ga_seeds": len(rs), "true": vals.mean(),
++                              "true_min": vals.min(), "true_max": vals.max(),
++                              "fitness": float(np.mean([-df.loc[df.generation == g, "best_fitness"].iloc[0] for df in rs.values()])),
++                              "hours": float(np.mean([df.loc[df.generation == g, "time_seconds"].iloc[0] for df in rs.values()])) / 3600})
++                last[v] = (g, {s: t[i] for s, i in ids.items()},
++                           {s: df.loc[df.generation == g, "best_genes"].iloc[0].strip() for s, df in rs.items()},
++                           {s: -df.loc[df.generation == g, "best_fitness"].iloc[0] for s, df in rs.items()},
++                           {s: df.loc[df.generation == g, "time_seconds"].iloc[0] / 3600 for s, df in rs.items()})
++        ref = np.array(list(last["mNfesS"][1].values())) if "mNfesS" in last else None
++        for v, (g, tv, gv, fv, hv) in last.items():
++            a = np.array(list(tv.values()))
++            p = stats.ttest_ind(a, ref, equal_var=False).pvalue if ref is not None and v != "mNfesS" and len(a) > 1 else np.nan
++            final.append({"N": n, "variant": v, "generation": g, "n_ga_seeds": len(a), "true": a.mean(),
++                          "true_sd": a.std(ddof=1) if len(a) > 1 else np.nan, "true_min": a.min(),
++                          "fitness": np.mean(list(fv.values())), "hours": np.mean(list(hv.values())),
++                          "diff_vs_sigmoid": a.mean() - ref.mean() if ref is not None else np.nan, "p_vs_sigmoid": p})
++            for s in tv:
++                feat, cells = layout_features(gv[s])
++                per_seed.append({"N": n, "variant": v, "ga_seed": s, "generation": g, "true": tv[s], "fitness": fv[s],
++                                 "hours": hv[s], **feat, "free_flow": n / feat["d"], "eta": tv[s] / (n / feat["d"])})
++                if s == min(tv):
++                    layouts[f"{n}:{v}"] = {"seed": s, "true": tv[s], "fitness": fv[s], **feat, **cells}
++    curve, final = pd.DataFrame(curve), pd.DataFrame(final)
++    curve.to_csv(os.path.join(OUT, "curve.csv"), index=False)
++    final.to_csv(os.path.join(OUT, "final.csv"), index=False)
++    per_seed = pd.DataFrame(per_seed)
++    per_seed.to_csv(os.path.join(OUT, "per_seed.csv"), index=False)
++    import json
++    with open(os.path.join(OUT, "layouts.json"), "w") as f:
++        json.dump(layouts, f, separators=(",", ":"))
++    with pd.option_context("display.width", 200, "display.float_format", "{:.3f}".format):
++        print(per_seed.groupby(["N", "variant"])[["true", "fitness", "d", "free_flow", "eta", "n_inducts", "n_ejects"]].mean())
++    with pd.option_context("display.width", 200, "display.float_format", "{:.3f}".format):
++        print(final.to_string(index=False))
++    print(f"Saved: {OUT}/curve.csv, final.csv, per_seed.csv")
++
++
++if __name__ == "__main__":
++    main()
+--- /dev/null	2026-11-16 13:18:16.712015141 +0900
++++ bench/data/astar/report/build_astar_report.py	2026-11-24 06:58:42.401920888 +0900
+@@ -0,0 +1,40 @@
++"""Build the A* GA comparison page: inject bench/data/astar/*.csv / layouts.json into template.html.
++Usage: python bench/data/astar/report/build_astar_report.py  -> bench/data/astar/report/index.html"""
++import json
++import os
++
++import pandas as pd
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++D = os.path.dirname(HERE)
++V = ["ASTAR", "RHCR", "mNfesS"]
++
++curve = pd.read_csv(os.path.join(D, "curve.csv"))
++final = pd.read_csv(os.path.join(D, "final.csv"))
++seeds = pd.read_csv(os.path.join(D, "per_seed.csv"))
++layouts = json.load(open(os.path.join(D, "layouts.json")))
++
++data = {"curve": {}, "final": [], "seeds": [], "layouts": {}}
++for (n, v), g in curve[curve.variant.isin(V)].groupby(["N", "variant"]):
++    g = g.sort_values("generation")
++    data["curve"].setdefault(str(n), {})[v] = [
++        {"g": int(r.generation), "h": round(r.hours, 4), "t": round(r.true, 4), "lo": round(r.true_min, 4),
++         "hi": round(r.true_max, 4), "f": round(r.fitness, 4), "k": int(r.n_ga_seeds)} for r in g.itertuples()]
++for r in final[final.variant.isin(V)].itertuples():
++    sub = seeds[(seeds.N == r.N) & (seeds.variant == r.variant)]
++    data["final"].append({"n": int(r.N), "v": r.variant, "g": int(r.generation), "k": int(r.n_ga_seeds),
++                          "t": round(r.true, 4), "min": round(r.true_min, 4), "f": round(r.fitness, 4),
++                          "h": round(r.hours, 3), "d": round(sub.d.mean(), 3), "eta": round(sub.eta.mean(), 4),
++                          "diff": None if pd.isna(r.diff_vs_sigmoid) or r.variant == "mNfesS" else round(r.diff_vs_sigmoid, 4),
++                          "p": None if pd.isna(r.p_vs_sigmoid) else float(f"{r.p_vs_sigmoid:.2g}")})
++for r in seeds[seeds.variant.isin(V)].itertuples():
++    data["seeds"].append({"n": int(r.N), "v": r.variant, "s": int(r.ga_seed), "t": round(r.true, 4),
++                          "f": round(r.fitness, 4), "d": round(r.d, 3), "eta": round(r.eta, 4)})
++for k, L in layouts.items():
++    n, v = k.split(":")
++    if v in V:
++        data["layouts"][k] = {kk: L[kk] for kk in ("seed", "true", "fitness", "d", "size", "obstacles", "inducts", "ejects")}
++
++html = open(os.path.join(HERE, "template.html")).read().replace("__DATA__", json.dumps(data, separators=(",", ":")))
++open(os.path.join(HERE, "index.html"), "w").write(html)
++print(len(html), "bytes ->", os.path.join(HERE, "index.html"))
+--- /dev/null	2026-11-16 13:18:16.712015141 +0900
++++ bench/data/astar/report/template.html	2026-11-24 07:00:56.728188486 +0900
+@@ -0,0 +1,412 @@
++<title>A* 評価 GA の比較</title>
++<meta name="claude:viewport-fit-sides" content="cover">
++<link rel="preconnect" href="https://fonts.googleapis.com">
++<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400;500;700&family=Zen+Kaku+Gothic+New:wght@700&family=IBM+Plex+Mono:wght@400;500&display=swap">
++<style>
++/* Layout: one reading column (~760px) for prose; full-width chart bands and tables that scroll inside their own boxes */
++:root {
++  --bg: #f6f6f3; --surface: #fcfcfb; --ink: #16181d; --ink-2: #4f5259; --ink-3: #7c7f86;
++  --rule: #dfe0dc; --grid: #e7e7e3; --axis: #c3c4bf; --accent: #2a5fa8; --chip: #e9edf3;
++  --s-astar: #eb6834; --s-rhcr: #2a78d6; --s-sig: #1baf7a;
++  --cell-obs: #b9bab4; --cell-free: #fcfcfb; --cell-line: #e4e4df;
++  --f-head: "Zen Kaku Gothic New", "Noto Sans JP", "Hiragino Sans", sans-serif;
++  --f-body: "Noto Sans JP", "Hiragino Sans", "Yu Gothic", sans-serif;
++  --f-num: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
++}
++@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
++  --bg: #121315; --surface: #1a1a19; --ink: #eeeee9; --ink-2: #c3c2b7; --ink-3: #94958f;
++  --rule: #303236; --grid: #2a2b2d; --axis: #4a4c50; --accent: #8db4ec; --chip: #24282f;
++  --s-astar: #d95926; --s-rhcr: #3987e5; --s-sig: #199e70;
++  --cell-obs: #55575b; --cell-free: #1a1a19; --cell-line: #2c2d2f; color-scheme: dark } }
++:root[data-theme="dark"] {
++  --bg: #121315; --surface: #1a1a19; --ink: #eeeee9; --ink-2: #c3c2b7; --ink-3: #94958f;
++  --rule: #303236; --grid: #2a2b2d; --axis: #4a4c50; --accent: #8db4ec; --chip: #24282f;
++  --s-astar: #d95926; --s-rhcr: #3987e5; --s-sig: #199e70;
++  --cell-obs: #55575b; --cell-free: #1a1a19; --cell-line: #2c2d2f; color-scheme: dark }
++body { background: var(--bg); color: var(--ink); font-family: var(--f-body); font-size: 15px; line-height: 1.75;
++  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); padding-block: 40px 64px; }
++main { max-width: 1080px; margin: 0 auto; display: grid; gap: 44px; }
++main > * { min-width: 0; }
++.col { max-width: 760px; }
++h1, h2 { font-family: var(--f-head); text-wrap: balance; margin: 0; }
++h1 { font-size: clamp(26px, 4.2vw, 36px); line-height: 1.3; letter-spacing: 0.01em; }
++h2 { font-size: 21px; line-height: 1.4; margin-bottom: 12px; }
++p { margin: 0 0 10px; } ul { margin: 0; padding-left: 1.3em; } li { margin-bottom: 6px; }
++.eyebrow { font-size: 12px; letter-spacing: 0.08em; color: var(--ink-3); margin-bottom: 10px; }
++.lede { color: var(--ink-2); margin-top: 14px; }
++.num { font-family: var(--f-num); font-variant-numeric: tabular-nums; }
++.findings { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 1px; background: var(--rule);
++  border: 1px solid var(--rule); border-radius: 10px; overflow: hidden; }
++.finding { background: var(--surface); padding: 18px 18px 16px; min-width: 0; }
++.finding .k { font-size: 12px; color: var(--ink-3); letter-spacing: 0.06em; }
++.finding .v { font-family: var(--f-head); font-size: 18px; line-height: 1.45; margin: 6px 0 8px; }
++.finding p { font-size: 13.5px; color: var(--ink-2); margin: 0; }
++.chartband { background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; padding: 18px 18px 10px; min-width: 0; }
++.controls { display: flex; flex-wrap: wrap; gap: 10px 22px; align-items: center; margin-bottom: 10px; }
++.seg { display: inline-flex; flex-wrap: wrap; border: 1px solid var(--axis); border-radius: 8px; overflow: hidden; }
++.seg button { font: inherit; font-size: 13px; padding: 5px 13px; background: transparent; color: var(--ink-2); border: 0; cursor: pointer; }
++.seg button[aria-pressed="true"] { background: var(--ink); color: var(--surface); }
++.seg button:focus-visible, label:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
++.controls label { font-size: 13px; color: var(--ink-2); display: inline-flex; gap: 6px; align-items: center; cursor: pointer; }
++.legend { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 13px; color: var(--ink-2); margin-bottom: 6px; }
++.legend span { display: inline-flex; align-items: center; gap: 6px; }
++.legend svg { width: 26px; height: 12px; flex: none; overflow: visible; }
++.panels { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 8px 18px; }
++.panels.two { grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); }
++.panel { min-width: 0; position: relative; }
++.panel h3 { font-family: var(--f-head); font-size: 15px; margin: 6px 0 0; }
++.panel h3 small { font-family: var(--f-body); font-weight: 400; color: var(--ink-3); font-size: 12px; margin-left: 6px; }
++.panel > svg { width: 100%; height: auto; display: block; }
++.tick { font-family: var(--f-num); font-size: 10.5px; fill: var(--ink-3); }
++.axlabel { font-size: 11px; fill: var(--ink-3); }
++.tip { position: absolute; pointer-events: none; background: var(--ink); color: var(--surface); font-size: 12px; line-height: 1.55;
++  padding: 7px 10px; border-radius: 6px; white-space: nowrap; z-index: 2; }
++.tip b { font-weight: 500; }
++.note { font-size: 12.5px; color: var(--ink-3); margin-top: 8px; }
++.tablewrap { overflow-x: auto; border: 1px solid var(--rule); border-radius: 10px; background: var(--surface); }
++table { border-collapse: collapse; width: 100%; font-size: 13.5px; min-width: 760px; }
++th, td { padding: 8px 12px; text-align: right; border-bottom: 1px solid var(--rule); white-space: nowrap; }
++th { font-weight: 500; color: var(--ink-3); font-size: 12px; background: var(--surface); }
++td:first-child, th:first-child { text-align: left; }
++tbody tr:last-child td { border-bottom: 0; }
++tr.group td { font-family: var(--f-head); background: var(--bg); color: var(--ink); font-size: 13px; padding-top: 7px; padding-bottom: 7px; }
++td .sw { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 7px; vertical-align: 1px; }
++.best { font-weight: 500; color: var(--ink); }
++.dim { color: var(--ink-3); }
++.maps { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 18px; }
++.map { min-width: 0; }
++.map h3 { font-family: var(--f-head); font-size: 14.5px; margin: 0 0 6px; display: flex; align-items: center; gap: 7px; }
++.map > svg { width: 100%; max-width: 300px; height: auto; display: block; }
++.map h3 svg { width: 12px; height: 12px; flex: none; overflow: visible; }
++.map dl { display: grid; grid-template-columns: auto 1fr; gap: 0 12px; font-size: 13px; margin: 8px 0 0; color: var(--ink-2); }
++.map dt { color: var(--ink-3); } .map dd { margin: 0; text-align: right; font-family: var(--f-num); max-width: 160px; }
++.maplegend { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 13px; color: var(--ink-2); margin-top: 12px; }
++.maplegend span { display: inline-flex; align-items: center; gap: 6px; }
++.maplegend svg { width: 14px; height: 14px; flex: none; }
++footer { font-size: 12.5px; color: var(--ink-3); border-top: 1px solid var(--rule); padding-top: 16px; }
++code { font-family: var(--f-num); font-size: 12.5px; background: var(--chip); padding: 1px 5px; border-radius: 4px; }
++@media (max-width: 520px) { body { font-size: 14.5px; } }
++</style>
++
++<main>
++  <header class="col">
++    <div class="eyebrow">自動倉庫レイアウト GA ・ 評価方法の比較 ・ 2026-11-24</div>
++    <h1>衝突を無視する A* で評価すると、GA はどんなレイアウトを選ぶか</h1>
++    <p class="lede">GA の評価を3通りにして、10〜60台のそれぞれで実際に回した。A*（各エージェントが自分の最短経路を進み、ぶつかり合いを無視する）、RHCR（PBS で衝突を避ける本番と同じシミュレーション）、シグモイド提案（予測モデル）。各 GA の最良レイアウトを、RHCR シード1〜5の平均で確かめた。</p>
++  </header>
++
++  <section class="findings" aria-label="要点">
++    <div class="finding"><div class="k">A* を評価に使う GA</div><div class="v">20台以上で大きく崩れる</div>
++      <p>最終世代の真値は 30台 0.60、40台 0.32、60台 0.20。シグモイド提案は 2.61、3.35、4.54。20台以上はすべて有意（p&lt;0.03）。</p></div>
++    <div class="finding"><div class="k">A* が見ている値</div><div class="v">渋滞なしの上限 N ÷ 距離</div>
++      <p>A* の評価値は「台数 ÷ 入口から出口までの平均距離」とほぼ同じ（相関 0.9999）。GA は台数によらず距離を 8.5〜9.1 まで縮める。</p></div>
++    <div class="finding"><div class="k">渋滞を見る2つの GA</div><div class="v">台数が増えるほど距離を伸ばす</div>
++      <p>RHCR とシグモイド提案は、平均距離を 10台の約9 から 60台の約11 へ伸ばし、すれ違う余地を残す。</p></div>
++    <div class="finding"><div class="k">10台</div><div class="v">A* でもほぼ通るが、少し低い</div>
++      <p>真値 0.936 対 1.018（p=0.08）。25回中1回が詰まった（0.02）。詰まらなかった回でも 0.92〜1.00。</p></div>
++  </section>
++
++  <section>
++    <div class="col">
++      <h2>最終世代の真値（台数ごと）</h2>
++      <p>大きな点は GA 5本（RHCR は1〜6本）の平均、小さな点は1本ずつ。破線は GA が評価に使った値。A* の破線は台数に比例して上がるが、真値は 20台をピークに下がる。</p>
++    </div>
++    <div class="chartband">
++      <div class="controls">
++        <label><input type="checkbox" id="byn-fit" checked> GA の評価値（破線）を表示</label>
++      </div>
++      <div class="legend" id="legend-byn"></div>
++      <div class="panels" id="byn"></div>
++    </div>
++  </section>
++
++  <section>
++    <div class="col">
++      <h2>真値の推移</h2>
++      <p>各チェックポイントの最良レイアウトの真値（GA の本数で平均）。A* の GA は、40台以上では10世代目がいちばん高く、世代が進むほど下がる。</p>
++    </div>
++    <div class="chartband">
++      <div class="controls">
++        <div class="seg" role="group" aria-label="横軸">
++          <button type="button" id="x-gen" aria-pressed="true">世代</button>
++          <button type="button" id="x-hours" aria-pressed="false">経過時間（対数）</button>
++        </div>
++        <label><input type="checkbox" id="curve-fit"> GA の評価値（破線）を表示</label>
++      </div>
++      <div class="legend" id="legend-curve"></div>
++      <div class="panels" id="curves"></div>
++      <p class="note">経過時間は1本あたりの実時間。並列のさせ方が GA ごとに違う（A* は1本あたり1〜3プロセスで15本同時、RHCR は1本あたり3〜26プロセス、シグモイド提案は15本同時）ので、目安として見てほしい。</p>
++    </div>
++  </section>
++
++  <section>
++    <div class="col">
++      <h2>なぜ崩れるか：入口から出口までの距離</h2>
++      <p>左は最終レイアウトの入口（Induct）から出口（Eject）までの平均距離 d̄。右は渋滞のなさ η = 真値 ÷ (台数 ÷ d̄) で、1 なら一度も待たずに走れたことになる。A* の GA は d̄ を詰め続け、30台以上では η が 0.03〜0.17 まで落ちる。</p>
++    </div>
++    <div class="chartband">
++      <div class="legend" id="legend-mech"></div>
++      <div class="panels two" id="mech"></div>
++    </div>
++  </section>
++
++  <section>
++    <div class="col">
++      <h2>最終レイアウト</h2>
++      <p>GA シード1（RHCR の 30台はシード0）の最終世代の最良レイアウト。灰色が設備、● が入口、□ が出口。</p>
++    </div>
++    <div class="chartband">
++      <div class="controls">
++        <div class="seg" role="group" aria-label="台数" id="map-n"></div>
++      </div>
++      <div class="maps" id="maps"></div>
++      <div class="maplegend" id="maplegend"></div>
++    </div>
++  </section>
++
++  <section>
++    <div class="col"><h2>最終の比較</h2>
++      <p>どれも500世代目（499）の最良。差と p はシグモイド提案との比較（Welch の t 検定）。RHCR の 40〜60台は1本なので検定していない。</p></div>
++    <div class="tablewrap"><table>
++      <thead><tr><th>GA</th><th>本数</th><th>時間／本</th><th>真値（平均）</th><th>最も低い1本</th><th>GA の評価値</th><th>平均距離 d̄</th><th>η</th><th>シグモイドとの差</th><th>p</th></tr></thead>
++      <tbody id="final"></tbody>
++    </table></div>
++  </section>
++
++  <section class="col">
++    <h2>わかったこと</h2>
++    <ul>
++      <li><b>A* の評価は、渋滞なしの上限そのもの。</b>評価値は 台数 ÷ d̄ の 0.99〜1.05 倍に収まる。GA はこれを上げるために、入口と出口を近づけ、通路を詰める。</li>
++      <li><b>台数が多いほど崩れ方がひどい。</b>10世代目の真値は 40台 2.08、60台 0.48 で、そこから下がり続けた。最終世代では 50・60台の η が 0.03 で、ほとんどの RHCR 実行が途中で詰まって止まっている。</li>
++      <li><b>渋滞を見る GA は、台数に合わせて距離を選ぶ。</b>RHCR とシグモイド提案は、台数が増えるほど d̄ を長くする（10台 8.8〜9.3 → 60台 11.0〜11.3）。同じ距離の短さを追う A* とは、20台ですでに分かれる。</li>
++      <li><b>RHCR とシグモイド提案は、どの台数でも同じくらい。</b>差は −0.08〜+0.03 で、有意な差はない。時間はシグモイド提案が1本 0.7〜1.3 時間、RHCR が 2〜72 時間。</li>
++      <li><b>研究の位置づけとして。</b>以前の FLP（距離だけ）を目的にした GA と同じ結論で、「渋滞を見ない評価では、台数が多いほど逆効果になる」ことを、シミュレーションを使った評価（A*）でも確かめた。</li>
++    </ul>
++  </section>
++
++  <section class="col">
++    <h2>設定</h2>
++    <ul>
++      <li>GA：集団100、500世代、ランダム変異、GA シード1〜5（RHCR の 20台は1〜3、30台は0〜5、40〜60台は1）。目的は指定した台数でのスループット（1000ステップ）。</li>
++      <li>A*：RHCR の <code>--solver ASTAR</code>。各エージェントが単独の A* で経路を引き、衝突判定をしない。1回の評価は約1秒（60台）。</li>
++      <li>RHCR：各個体を RHCR 1回（PBS、シード1）で評価。</li>
++      <li>シグモイド提案：Stage 1 に台数つきヒートマップ予測（s1N）、Stage 2 に η を 1.05·sigmoid(L(N) + S(N)·z) で出すモデル（mNf_etaS_s1N）。10・30・50台で学習。</li>
++      <li>真値：各チェックポイントの最良を PBS、RHCR シード1〜5、1000ステップで評価した平均。失敗は0として数える。</li>
++    </ul>
++  </section>
++
++  <footer>データ：<code>bench/data/astar/</code>（<code>curve.csv</code>、<code>final.csv</code>、<code>per_seed.csv</code>、<code>layouts.json</code>、<code>bench/analyze_astar.py</code>）。A* の GA は <code>bench/run_astar_ga.sh</code>、10・30・50台の追加分は <code>bench/run_103050_queue.sh</code>。経緯は <code>changelog/CHANGELOG.md</code> の 2026-11-23 の節。</footer>
++</main>
++
++<script>
++const DATA = __DATA__;
++const SERIES = [
++  { key: "ASTAR", label: "A* を評価に使う GA", color: "--s-astar", shape: "triangle" },
++  { key: "RHCR", label: "RHCR を評価に使う GA", color: "--s-rhcr", shape: "square" },
++  { key: "mNfesS", label: "シグモイド提案（予測モデル）", color: "--s-sig", shape: "circle" },
++];
++const NS = ["10", "20", "30", "40", "50", "60"];
++const NSVG = "http://www.w3.org/2000/svg";
++const el = (n, a = {}, p) => { const e = document.createElementNS(NSVG, n); for (const k in a) e.setAttribute(k, a[k]); if (p) p.appendChild(e); return e; };
++const col = v => `var(${v})`;
++const fmt = (v, d = 3) => v == null ? "—" : v.toFixed(d);
++
++function marker(shape, x, y, color, parent, r = 4.5) {
++  let m;
++  if (shape === "square") m = el("rect", { x: x - r + 0.5, y: y - r + 0.5, width: 2 * r - 1, height: 2 * r - 1, rx: 1.5 }, parent);
++  else if (shape === "triangle") m = el("path", { d: `M${x} ${y - r - 1}L${x + r + 0.8} ${y + r - 0.6}L${x - r - 0.8} ${y + r - 0.6}Z` }, parent);
++  else m = el("circle", { cx: x, cy: y, r }, parent);
++  m.setAttribute("fill", color); m.setAttribute("stroke", "var(--surface)"); m.setAttribute("stroke-width", "2");
++  return m;
++}
++
++function legend(id, withFit) {
++  const L = document.getElementById(id);
++  SERIES.forEach(s => {
++    const sp = document.createElement("span");
++    const sv = el("svg", { viewBox: "0 0 26 12" });
++    el("line", { x1: 1, y1: 6, x2: 25, y2: 6, stroke: col(s.color), "stroke-width": 2 }, sv);
++    marker(s.shape, 13, 6, col(s.color), sv, 4);
++    sp.appendChild(sv); sp.append(s.label); L.appendChild(sp);
++  });
++  if (withFit) {
++    const sp = document.createElement("span");
++    const sv = el("svg", { viewBox: "0 0 26 12" });
++    el("line", { x1: 1, y1: 6, x2: 25, y2: 6, stroke: "var(--ink-3)", "stroke-width": 1.4, "stroke-dasharray": "4 3" }, sv);
++    sp.appendChild(sv); sp.append("GA の評価値"); sp.className = "leg-fit"; L.appendChild(sp);
++  }
++}
++
++function niceTicks(lo, hi, n = 5) {
++  const step0 = (hi - lo) / n, mag = Math.pow(10, Math.floor(Math.log10(step0)));
++  const step = [1, 2, 2.5, 5, 10].map(m => m * mag).find(s => s >= step0);
++  const out = []; for (let v = Math.ceil(lo / step) * step; v <= hi + 1e-9; v += step) out.push(+v.toFixed(6));
++  return out;
++}
++
++// hover helper: nearest hit within 26 viewBox units
++function hover(box, svg, W, H, hits, html) {
++  const tip = document.createElement("div"); tip.className = "tip"; tip.hidden = true;
++  const ring = el("circle", { r: 8, fill: "none", stroke: "var(--ink)", "stroke-width": 1.5, visibility: "hidden" }, svg);
++  const overlay = el("rect", { x: 0, y: 0, width: W, height: H, fill: "transparent" }, svg);
++  const hide = () => { tip.hidden = true; ring.setAttribute("visibility", "hidden"); };
++  const show = ev => {
++    const r = svg.getBoundingClientRect(), sx = (ev.clientX - r.left) * W / r.width, sy = (ev.clientY - r.top) * H / r.height;
++    let best = null, bd = 1e9; hits.forEach(h => { const d = Math.hypot(h.x - sx, h.y - sy); if (d < bd) { bd = d; best = h; } });
++    if (!best || bd > 26) return hide();
++    ring.setAttribute("cx", best.x); ring.setAttribute("cy", best.y); ring.setAttribute("visibility", "visible");
++    tip.innerHTML = html(best); tip.hidden = false;
++    const bx = box.getBoundingClientRect(), px = best.x * r.width / W + r.left - bx.left, py = best.y * r.height / H + r.top - bx.top;
++    const tw = tip.offsetWidth; tip.style.left = Math.max(0, Math.min(bx.width - tw, px - tw / 2)) + "px";
++    tip.style.top = (py - tip.offsetHeight - 12) + "px";
++  };
++  overlay.addEventListener("pointermove", show); overlay.addEventListener("pointerdown", show); overlay.addEventListener("pointerleave", hide);
++  box.appendChild(tip);
++}
++
++function axes(svg, m, W, H, X, Y, yt, xt, xfmt, xlabel, ydec) {
++  yt.forEach(v => { el("line", { x1: m.l, x2: W - m.r, y1: Y(v), y2: Y(v), stroke: "var(--grid)", "stroke-width": 1 }, svg);
++    el("text", { x: m.l - 6, y: Y(v) + 3.5, "text-anchor": "end", class: "tick" }, svg).textContent = v.toFixed(ydec); });
++  xt.forEach(v => el("text", { x: X(v), y: H - m.b + 15, "text-anchor": "middle", class: "tick" }, svg).textContent = xfmt(v));
++  el("line", { x1: m.l, x2: W - m.r, y1: H - m.b, y2: H - m.b, stroke: "var(--axis)", "stroke-width": 1 }, svg);
++  el("text", { x: W - m.r, y: H - 3, "text-anchor": "end", class: "axlabel" }, svg).textContent = xlabel;
++}
++const dec = yt => (yt[1] - yt[0] < 0.1 ? 2 : yt[1] - yt[0] < 1 ? 1 : 0);
++
++// ---- value vs N (final generation): means + per-GA-seed dots
++function byN(target, key, opts) {
++  const box = document.createElement("div"); box.className = "panel";
++  if (opts.title) box.innerHTML = `<h3>${opts.title}<small>${opts.sub || ""}</small></h3>`;
++  const W = opts.W || 680, H = opts.H || 300, m = { l: 46, r: 14, t: 14, b: 34 };
++  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": opts.aria });
++  const fin = DATA.final, seeds = DATA.seeds;
++  const vals = seeds.map(s => s[key]).concat(opts.fit ? fin.map(f => f.f) : []);
++  const ylo = opts.ylo ?? Math.min(...vals) * 0.96, yhi = Math.max(...vals) * 1.04;
++  const X = n => m.l + 22 + (n - 10) / 50 * (W - m.l - m.r - 44);
++  const Y = v => m.t + (yhi - v) / (yhi - ylo) * (H - m.t - m.b);
++  const yt = niceTicks(ylo, yhi, 5);
++  axes(svg, m, W, H, X, Y, yt, [10, 20, 30, 40, 50, 60], v => v + "台", "台数", dec(yt));
++  const off = { ASTAR: -9, RHCR: 0, mNfesS: 9 };
++  const hits = [];
++  SERIES.forEach(s => {
++    const rows = fin.filter(f => f.v === s.key).sort((a, b) => a.n - b.n);
++    if (opts.fit) el("polyline", { points: rows.map(r => `${X(r.n)},${Y(r.f)}`).join(" "), fill: "none", stroke: col(s.color), "stroke-width": 1.4, "stroke-dasharray": "5 4", opacity: 0.8 }, svg);
++    seeds.filter(r => r.v === s.key).forEach(r => el("circle", { cx: X(r.n) + off[s.key], cy: Y(r[key]), r: 2.6, fill: col(s.color), opacity: 0.45 }, svg));
++    const meanOf = r => key === "t" ? r.t : r[key];
++    el("polyline", { points: rows.map(r => `${X(r.n)},${Y(meanOf(r))}`).join(" "), fill: "none", stroke: col(s.color), "stroke-width": 2, "stroke-linejoin": "round" }, svg);
++    rows.forEach(r => { marker(s.shape, X(r.n), Y(meanOf(r)), col(s.color), svg, 5); hits.push({ x: X(r.n), y: Y(meanOf(r)), r, s }); });
++  });
++  hover(box, svg, W, H, hits, ({ r, s }) => `<b>${s.label}</b>・${r.n}台（${r.k}本）<br>真値 <b>${fmt(r.t)}</b>（最低 ${fmt(r.min)}）<br>GA の評価値 ${fmt(r.f)}<br>平均距離 d̄ ${fmt(r.d, 2)}・η ${fmt(r.eta)}`);
++  box.prepend(svg); if (opts.title) box.prepend(box.querySelector("h3"));
++  target.appendChild(box);
++}
++
++const st = { x: "gen", fit: false, bynFit: true, mapN: "40" };
++
++function drawByN() {
++  const P = document.getElementById("byn"); P.innerHTML = "";
++  document.querySelector("#legend-byn .leg-fit").hidden = !st.bynFit;
++  byN(P, "t", { fit: st.bynFit, ylo: 0, aria: "台数ごとの最終世代の真値", W: 760, H: 320 });
++}
++
++function drawMech() {
++  const P = document.getElementById("mech"); P.innerHTML = "";
++  byN(P, "d", { title: "平均距離 d̄", sub: "入口→出口の最短距離の平均（マス）", aria: "台数ごとの平均距離", W: 420, H: 270 });
++  byN(P, "eta", { title: "渋滞のなさ η", sub: "真値 ÷ (台数 ÷ d̄)", ylo: 0, aria: "台数ごとの η", W: 420, H: 270 });
++}
++
++function drawCurves() {
++  const P = document.getElementById("curves"); P.innerHTML = "";
++  document.querySelector("#legend-curve .leg-fit").hidden = !st.fit;
++  NS.forEach(n => {
++    const box = document.createElement("div"); box.className = "panel";
++    box.innerHTML = `<h3>${n}台<small>${+n % 20 === 0 ? "学習していない台数" : "学習した台数"}</small></h3>`;
++    const W = 340, H = 240, m = { l: 40, r: 10, t: 12, b: 34 };
++    const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": `${n}台の真値の推移` });
++    const d = DATA.curve[n];
++    const pts = SERIES.flatMap(s => d[s.key] || []);
++    const ys = pts.flatMap(p => st.fit ? [p.t, p.f] : [p.t]);
++    const ylo = 0, yhi = Math.max(...ys) * 1.06;
++    const lo = Math.log10(0.015), hi = Math.log10(100);
++    const X = st.x === "hours" ? v => m.l + (Math.log10(v) - lo) / (hi - lo) * (W - m.l - m.r) : v => m.l + v / 510 * (W - m.l - m.r);
++    const Y = v => m.t + (yhi - v) / (yhi - ylo) * (H - m.t - m.b);
++    const yt = niceTicks(ylo, yhi, 5);
++    const xt = st.x === "hours" ? [0.1, 1, 10, 100] : [0, 100, 200, 300, 400, 500];
++    axes(svg, m, W, H, X, Y, yt, xt, v => st.x === "hours" ? v + " h" : v, st.x === "hours" ? "経過時間" : "世代", dec(yt));
++    const hits = [];
++    SERIES.forEach(s => {
++      const arr = d[s.key]; if (!arr) return;
++      const xy = arr.map(p => [X(st.x === "hours" ? Math.max(p.h, 0.015) : p.g), p]);
++      if (st.fit) el("polyline", { points: xy.map(([x, p]) => `${x},${Y(p.f)}`).join(" "), fill: "none", stroke: col(s.color), "stroke-width": 1.3, "stroke-dasharray": "4 3", opacity: 0.75 }, svg);
++      el("polyline", { points: xy.map(([x, p]) => `${x},${Y(p.t)}`).join(" "), fill: "none", stroke: col(s.color), "stroke-width": 2, "stroke-linejoin": "round" }, svg);
++      xy.forEach(([x, p]) => { marker(s.shape, x, Y(p.t), col(s.color), svg, 3.6); hits.push({ x, y: Y(p.t), p, s }); });
++    });
++    hover(box, svg, W, H, hits, ({ p, s }) => `<b>${s.label}</b>（${p.k}本）<br>${p.g}世代・${p.h < 1 ? (p.h * 60).toFixed(0) + " 分" : p.h.toFixed(1) + " 時間"}<br>真値 <b>${fmt(p.t)}</b>（${fmt(p.lo)}〜${fmt(p.hi)}）<br>GA の評価値 ${fmt(p.f)}`);
++    box.appendChild(svg); P.appendChild(box);
++  });
++}
++
++function drawMaps() {
++  const M = document.getElementById("maps"); M.innerHTML = "";
++  SERIES.forEach(s => {
++    const L = DATA.layouts[`${st.mapN}:${s.key}`]; if (!L) return;
++    const box = document.createElement("div"); box.className = "map";
++    const h = document.createElement("h3");
++    const sw = el("svg", { viewBox: "0 0 12 12", width: 12, height: 12 }); marker(s.shape, 6, 6, col(s.color), sw, 4.5);
++    h.appendChild(sw); h.append(s.label); box.appendChild(h);
++    const [R, C] = L.size, c = 16;
++    const svg = el("svg", { viewBox: `0 0 ${C * c} ${R * c}`, role: "img", "aria-label": `${st.mapN}台・${s.label}の最終レイアウト` });
++    el("rect", { x: 0, y: 0, width: C * c, height: R * c, fill: "var(--cell-free)", stroke: "var(--axis)", "stroke-width": 1 }, svg);
++    for (let i = 1; i < R; i++) el("line", { x1: 0, x2: C * c, y1: i * c, y2: i * c, stroke: "var(--cell-line)", "stroke-width": 0.6 }, svg);
++    for (let j = 1; j < C; j++) el("line", { y1: 0, y2: R * c, x1: j * c, x2: j * c, stroke: "var(--cell-line)", "stroke-width": 0.6 }, svg);
++    L.obstacles.forEach(([x, y]) => el("rect", { x: y * c, y: x * c, width: c, height: c, fill: "var(--cell-obs)" }, svg));
++    L.inducts.forEach(([x, y]) => el("circle", { cx: y * c + c / 2, cy: x * c + c / 2, r: c * 0.3, fill: "var(--ink)" }, svg));
++    L.ejects.forEach(([x, y]) => el("rect", { x: y * c + c * 0.22, y: x * c + c * 0.22, width: c * 0.56, height: c * 0.56, fill: "none", stroke: "var(--ink)", "stroke-width": 1.6 }, svg));
++    box.appendChild(svg);
++    const dl = document.createElement("dl");
++    dl.innerHTML = `<dt>真値</dt><dd>${fmt(L.true)}</dd><dt>GA の評価値</dt><dd>${fmt(L.fitness)}</dd><dt>平均距離 d̄</dt><dd>${fmt(L.d, 2)}</dd><dt>GA シード</dt><dd>${L.seed}</dd>`;
++    box.appendChild(dl); M.appendChild(box);
++  });
++}
++
++function mapControls() {
++  const S = document.getElementById("map-n");
++  NS.forEach(n => {
++    const b = document.createElement("button"); b.type = "button"; b.textContent = n + "台"; b.id = "map-" + n;
++    b.setAttribute("aria-pressed", String(n === st.mapN));
++    b.onclick = () => { st.mapN = n; S.querySelectorAll("button").forEach(x => x.setAttribute("aria-pressed", String(x === b))); drawMaps(); };
++    S.appendChild(b);
++  });
++  const L = document.getElementById("maplegend");
++  const item = (draw, text) => { const sp = document.createElement("span"); const sv = el("svg", { viewBox: "0 0 14 14" }); draw(sv); sp.appendChild(sv); sp.append(text); L.appendChild(sp); };
++  item(sv => el("rect", { x: 0, y: 0, width: 14, height: 14, fill: "var(--cell-obs)" }, sv), "設備（通れない）");
++  item(sv => el("circle", { cx: 7, cy: 7, r: 4.5, fill: "var(--ink)" }, sv), "入口（Induct）");
++  item(sv => el("rect", { x: 3, y: 3, width: 8, height: 8, fill: "none", stroke: "var(--ink)", "stroke-width": 1.6 }, sv), "出口（Eject）");
++}
++
++function finalTable() {
++  const tb = document.getElementById("final");
++  NS.forEach(n => {
++    const tr = document.createElement("tr"); tr.className = "group"; tr.innerHTML = `<td colspan="10">${n}台</td>`; tb.appendChild(tr);
++    const rows = SERIES.map(s => [s, DATA.final.find(f => f.v === s.key && f.n === +n)]).filter(([, r]) => r);
++    const top = Math.max(...rows.map(([, r]) => r.t));
++    rows.forEach(([s, r]) => {
++      const t = document.createElement("tr");
++      const diff = r.diff == null ? "—" : (r.diff >= 0 ? "+" : "−") + Math.abs(r.diff).toFixed(3);
++      const p = r.p == null ? "—" : r.p < 0.001 ? "&lt;0.001" : r.p.toFixed(3);
++      t.innerHTML = `<td><span class="sw" style="background:${col(s.color)}"></span>${s.label}</td><td class="num">${r.k}</td>` +
++        `<td class="num">${r.h.toFixed(1)} h</td><td class="num ${r.t === top ? "best" : ""}">${fmt(r.t)}</td><td class="num">${fmt(r.min)}</td>` +
++        `<td class="num dim">${fmt(r.f)}</td><td class="num">${fmt(r.d, 2)}</td><td class="num">${fmt(r.eta, 2)}</td><td class="num">${diff}</td><td class="num">${p}</td>`;
++      tb.appendChild(t);
++    });
++  });
++}
++
++legend("legend-byn", true); legend("legend-curve", true); legend("legend-mech", false);
++const bg = document.getElementById("x-gen"), bh = document.getElementById("x-hours");
++bg.onclick = () => { st.x = "gen"; bg.setAttribute("aria-pressed", "true"); bh.setAttribute("aria-pressed", "false"); drawCurves(); };
++bh.onclick = () => { st.x = "hours"; bh.setAttribute("aria-pressed", "true"); bg.setAttribute("aria-pressed", "false"); drawCurves(); };
++document.getElementById("curve-fit").onchange = e => { st.fit = e.target.checked; drawCurves(); };
++document.getElementById("byn-fit").onchange = e => { st.bynFit = e.target.checked; drawByN(); };
++mapControls(); drawByN(); drawCurves(); drawMech(); drawMaps(); finalTable();
++</script>

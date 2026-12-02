@@ -1,0 +1,441 @@
+--- changelog/orig_20261028/bench/eval_surrogate.py	2026-10-28 14:19:47.166782929 +0900
++++ bench/eval_surrogate.py	2026-10-28 14:20:24.997004642 +0900
+@@ -1,6 +1,7 @@
+ """Score surrogate models on the RHCR benchmark built by build_benchmark.py.
+ 
+ The ground truth of a layout is its throughput averaged over the RHCR seeds.
++With --flp the classical FLP costs (src/flow_cost.py) are scored too.
+ For every model the metrics of src/rank_metrics.py are reported per layout
+ source (R / G / N / all). When at least 3 seeds exist, an extra row
+ "RHCR_1seed" uses one seed's run as the "prediction" of the mean of the other
+@@ -29,6 +30,7 @@
+ 
+ import src.facility as facility
+ from build_benchmark import build_layout_info, str_to_genes
++from src.flow_cost import flow_costs
+ from src.ga import _file_digest
+ from src.rank_metrics import evaluate_predictions, pairwise_accuracy, top_pairwise_accuracy
+ 
+@@ -117,6 +119,8 @@
+                         help="Training layouts (N,18,18,3); benchmark layouts found in it are flagged")
+     parser.add_argument("--exclude_train", action="store_true",
+                         help="Drop benchmark layouts that also appear in the training layouts")
++    parser.add_argument("--flp", action="store_true",
++                        help="Also score the classical FLP costs of src/flow_cost.py as predictors")
+     parser.add_argument("--topk", type=int, nargs="+", default=[5, 20])
+     parser.add_argument("--margin", type=float, default=0.0,
+                         help="Skip pairs whose true throughputs differ by no more than this")
+@@ -177,6 +181,21 @@
+         for r in score_subsets(table, f"pred_{spec[0]}", "truth", args.topk, args.margin):
+             rows.append({"predictor": spec[0], **r})
+ 
++    if args.flp:
++        # Classical FLP costs as predictors (lower cost = better layout).
++        # FLP_sp is the free-flow throughput num_agents / uniform_sp, so its
++        # MAE and R2 are in throughput units; the other two are only orders.
++        costs = pd.DataFrame([flow_costs(info) for info in infos])
++        flp_preds = {
++            "FLP_pair": -costs.pair_sp.values,
++            "FLP_manh": -costs.uniform_manh.values,
++            "FLP_sp": args.num_agents / costs.uniform_sp.values,
++        }
++        for name, pred in flp_preds.items():
++            table[f"pred_{name}"] = pred
++            for r in score_subsets(table, f"pred_{name}", "truth", args.topk, args.margin):
++                rows.append({"predictor": name, **r})
++
+     if len(seeds) >= 3:
+         # One seed predicts the mean of the remaining seeds, averaged over the choice of seed
+         ref_rows = []
+--- changelog/orig_20261028/src/ga.py	2026-10-28 14:22:07.533523314 +0900
++++ src/ga.py	2026-10-28 14:22:26.180606002 +0900
+@@ -80,6 +80,11 @@
+                 batch_size=surrogate_batch_size,
+             )
+             self.solver = "SURROGATE"
++        elif metric == "flow_cost":
++            # Classical FLP objective (mean Induct-Eject distance), no simulation
++            from src.flow_cost import FlowCostEvaluator
++            self.evaluator = FlowCostEvaluator()
++            self.solver = "FLP"
+         elif self.solver == "LLLG":
+             self.evaluator = evaluator.LLLGEvaluator(lifelong_exe="/home/suzlab/search/lllg/build/main", tmp_dir=os.path.join(self.output_dir, "tmp"), solver=solver, num_agents=num_agents)
+         else:
+@@ -97,6 +102,8 @@
+         # reuse each other's results.
+         if use_surrogate:
+             self.cache_context = "m-" + _file_digest(heatmap_model_path, throughput_model_path)
++        elif metric == "flow_cost":
++            self.cache_context = "flp-f" + _file_digest(facilities_path, flows_path)
+         else:
+             self.cache_context = f"a{num_agents}-s{rhcr_seed}-f{_file_digest(facilities_path, flows_path)}"
+             if stop_on_majority_wait:
+@@ -225,7 +232,7 @@
+         return layout_info, None
+ 
+     def evaluate_population_batch(self, population):
+-        """Evaluate a whole generation with one batched surrogate call."""
++        """Evaluate a whole generation with one batched call (surrogate or flow_cost)."""
+         fitnesses = [None] * len(population)
+         pending = {}  # key -> (layout_info, indices of individuals sharing it)
+         for idx, genes in enumerate(population):
+@@ -246,7 +253,8 @@
+         for (key, (_, indices)), res in zip(pending.items(), results):
+             if not self.disable_cache:
+                 self.cache[key] = res
+-            fitness = self._calculate_score_from_metrics(res)
++            # None = failed evaluation, same penalty as evaluate_fitness
++            fitness = 300.0 if res is None else self._calculate_score_from_metrics(res)
+             for idx in indices:
+                 fitnesses[idx] = fitness
+         return fitnesses
+@@ -262,6 +270,9 @@
+             return float(res['total_cost'])
+         elif self.metric == "runtime":
+             return float(res['total_runtime'])
++        elif self.metric == "flow_cost":
++            # Mean shortest-path distance over Induct x Eject pairs (minimised)
++            return float(res['uniform_sp'])
+         else:
+             raise ValueError(f"Unknown metric: {self.metric}")
+ 
+@@ -440,8 +451,8 @@
+                 if not self.disable_cache and key in self.cache:
+                     cache_hits += 1
+             
+-            if self.use_surrogate:
+-                # Batched CNN inference over the whole generation
++            if self.use_surrogate or self.metric == "flow_cost":
++                # Batched CNN inference (or FLP cost) over the whole generation
+                 fitnesses = self.evaluate_population_batch(population)
+             elif self.num_workers > 1:
+                 # Parallel evaluation using ThreadPoolExecutor
+--- changelog/orig_20261028/run_ga.py	2026-10-28 14:22:07.536523327 +0900
++++ run_ga.py	2026-10-28 14:22:27.243610616 +0900
+@@ -53,7 +53,7 @@
+     
+     parser.add_argument("--lifelong_exe", type=str, default="/home/suzlab/search/RHCR/lifelong",
+                         help="Path to RHCR lifelong executable")
+-    parser.add_argument("--metric", type=str, choices=["throughput", "completed_tasks", "cost", "runtime"], default="throughput",
++    parser.add_argument("--metric", type=str, choices=["throughput", "completed_tasks", "cost", "runtime", "flow_cost"], default="throughput",
+                         help="Fitness metric to minimize (throughput = completed tasks per timestep and completed_tasks = total completed tasks; both are negated)")
+     parser.add_argument("--target_step", type=int, default=1000, help="Target timestep for completed tasks metric")
+     parser.add_argument("--init_target_step", type=int, default=100, help="Initial target timestep for fast evaluation")
+--- /dev/null	2026-10-20 15:25:49.136534108 +0900
++++ src/flow_cost.py	2026-10-28 14:22:20.841582667 +0900
+@@ -0,0 +1,92 @@
++"""Classical facility-layout (FLP) costs: flow x distance, without congestion.
++
++The RHCR SORTING scenario does not send agents along the flow pairs of the
++flows YAML. The pairs only mark cells: every `from` cell becomes an Induct
++station and every `to` cell an Eject station (see evaluator.convert_to_grid,
++where the first label a cell gets wins). Agents then alternate
++Induct -> Eject -> Induct, and each next station is drawn uniformly at random
++(SortingSystem::assign_induct_station / assign_eject_station). The flow
++matrix the simulator actually realises is therefore uniform over all
++Induct x Eject pairs, and every goal reached counts as one completed task.
++
++Costs returned by flow_costs():
++  pair_sp      sum over the YAML flow pairs of the shortest-path distance
++               (the literal "flow x distance" of the YAML, unit weights)
++  uniform_sp   mean shortest-path distance over all Induct x Eject pairs:
++               the expected length of one task leg in the simulator
++  uniform_manh same with Manhattan distance (aisles/obstacles ignored, as in
++               textbook FLP with rectilinear distance)
++Shortest paths are 4-connected BFS over the free cells, like RHCR's grid.
++"""
++
++from collections import deque
++
++import numpy as np
++
++
++def station_cells(layout_info):
++    """(induct cells, eject cells) as RHCR labels them."""
++    labels = {}
++    for src, dst in layout_info["agents"]:
++        labels.setdefault(src, "Induct")
++        labels.setdefault(dst, "Eject")
++    inducts = sorted(c for c, t in labels.items() if t == "Induct")
++    ejects = sorted(c for c, t in labels.items() if t == "Eject")
++    return inducts, ejects
++
++
++def bfs_distances(start, grid_size, obstacles):
++    """Grid of shortest-path lengths from start (np.inf where unreachable)."""
++    max_x, max_y = grid_size
++    dist = np.full((max_x, max_y), np.inf)
++    dist[start] = 0
++    queue = deque([start])
++    while queue:
++        x, y = queue.popleft()
++        d = dist[x, y] + 1
++        for nx, ny in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
++            if 0 <= nx < max_x and 0 <= ny < max_y and dist[nx, ny] == np.inf \
++                    and (nx, ny) not in obstacles:
++                dist[nx, ny] = d
++                queue.append((nx, ny))
++    return dist
++
++
++def flow_costs(layout_info):
++    """Dict of FLP costs (np.inf if some needed pair is disconnected)."""
++    grid_size, obstacles = layout_info["grid_size"], layout_info["obstacles"]
++    inducts, ejects = station_cells(layout_info)
++    sources = sorted(set(inducts) | {src for src, _ in layout_info["agents"]})
++    dist = {s: bfs_distances(s, grid_size, obstacles) for s in sources}
++
++    pair_sp = float(sum(dist[src][dst] for src, dst in layout_info["agents"]))
++    sp = np.array([[dist[i][e] for e in ejects] for i in inducts])
++    manh = np.array([[abs(i[0] - e[0]) + abs(i[1] - e[1]) for e in ejects] for i in inducts])
++    return {
++        "pair_sp": pair_sp,
++        "uniform_sp": float(sp.mean()),
++        "uniform_manh": float(manh.mean()),
++        "n_inducts": len(inducts),
++        "n_ejects": len(ejects),
++    }
++
++
++def free_flow_throughput(costs, num_agents):
++    """Tasks per timestep if no agent ever waited for another: one goal every
++    uniform_sp steps per agent. Actual / this = share kept under congestion."""
++    return num_agents / costs["uniform_sp"]
++
++
++class FlowCostEvaluator:
++    """GA evaluator for metric='flow_cost' (no simulation).
++
++    Same interface as RHCREvaluator / SurrogateEvaluator. A layout with a
++    disconnected Induct-Eject pair gives None, like a failed RHCR run.
++    """
++
++    def evaluate(self, layout_info, individual_id=None, target_step=None, **kwargs):
++        costs = flow_costs(layout_info)
++        return costs if np.isfinite(costs["uniform_sp"]) else None
++
++    def evaluate_batch(self, layout_infos):
++        return [self.evaluate(info) for info in layout_infos]
+--- /dev/null	2026-10-20 15:25:49.136534108 +0900
++++ bench/analyze_flp.py	2026-10-28 14:21:24.399318858 +0900
+@@ -0,0 +1,124 @@
++"""Step 2 / A1: how far the classical FLP cost explains throughput per agent count.
++
++For every benchmark layout it computes the FLP costs of src/flow_cost.py and
++compares them with the RHCR throughput (mean over seeds) for each agent count:
++  - Kendall tau of -cost vs throughput
++  - congestion efficiency = throughput / free-flow throughput (num_agents / uniform_sp)
++  - collapse rate (efficiency < --collapse) per quartile of uniform_sp
++Outputs <out_dir>/flp_costs.csv, flp_summary.csv and flp_scatter.png.
++
++Example:
++  python bench/analyze_flp.py --bench_dir bench/data/v1
++"""
++
++import argparse
++import json
++import os
++import sys
++
++import numpy as np
++import pandas as pd
++from scipy import stats
++
++PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++sys.path.insert(0, PROJECT_ROOT)
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++
++import src.facility as facility
++from build_benchmark import build_layout_info, str_to_genes
++from src.flow_cost import flow_costs
++
++
++def load_costs(bench_dir, out_dir):
++    path = os.path.join(out_dir, "flp_costs.csv")
++    if os.path.exists(path):
++        return pd.read_csv(path, dtype={"layout_id": str}).set_index("layout_id")
++    with open(os.path.join(bench_dir, "meta.json")) as f:
++        meta = json.load(f)["args"]
++    facilities = facility.load_facilities_from_file(meta["facilities"])
++    flow = facility.load_flow_pair_from_file(meta["flows"])
++    layouts = pd.read_csv(os.path.join(bench_dir, "layouts.csv"), dtype=str, keep_default_na=False)
++    rows = []
++    for lid, src, genes in zip(layouts.layout_id, layouts.source, layouts.genes):
++        info = build_layout_info(facilities, flow, str_to_genes(genes))
++        rows.append({"layout_id": lid, "source": src, **flow_costs(info)})
++    costs = pd.DataFrame(rows).set_index("layout_id")
++    costs.to_csv(path)
++    return costs
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    parser.add_argument("--bench_dir", required=True)
++    parser.add_argument("--out_dir", default=None, help="Default: <bench_dir>/flp")
++    parser.add_argument("--solver", default="PBS")
++    parser.add_argument("--target_step", type=int, default=1000)
++    parser.add_argument("--collapse", type=float, default=0.5,
++                        help="Efficiency below which a layout counts as collapsed")
++    args = parser.parse_args()
++    out_dir = args.out_dir or os.path.join(args.bench_dir, "flp")
++    os.makedirs(out_dir, exist_ok=True)
++
++    costs = load_costs(args.bench_dir, out_dir)
++    res = pd.read_csv(os.path.join(args.bench_dir, "results.csv"), dtype={"layout_id": str})
++    res = res[(res.solver == args.solver) & (res.target_step == args.target_step) & (res.status == "ok")]
++    per_seed = res.pivot_table(index=["num_agents", "layout_id"], columns="rhcr_seed", values="throughput")
++    per_seed = per_seed.dropna()  # finished on every seed, as in eval_surrogate.py
++
++    summary = []
++    data = {}
++    for n in sorted(per_seed.index.get_level_values(0).unique()):
++        ps = per_seed.loc[n]
++        d = costs.join(pd.DataFrame({"truth": ps.mean(axis=1), "seed_min": ps.min(axis=1)}), how="inner")
++        d = d[np.isfinite(d.uniform_sp)]
++        d["free_flow"] = n / d.uniform_sp
++        d["eff"] = d.truth / d.free_flow
++        data[n] = d
++        quart = pd.qcut(d.uniform_sp, 4, labels=["Q1(short)", "Q2", "Q3", "Q4(long)"])
++        row = {"num_agents": n, "n_layouts": len(d)}
++        for col in ["pair_sp", "uniform_manh", "uniform_sp"]:
++            row[f"tau_{col}"] = stats.kendalltau(-d[col], d.truth).statistic
++        for src in ["R", "G"]:
++            s = d[d.source == src]
++            row[f"tau_uniform_sp_{src}"] = stats.kendalltau(-s.uniform_sp, s.truth).statistic
++        row["eff_median"] = d.eff.median()
++        row["eff_q10"] = d.eff.quantile(0.1)
++        row["collapse_rate"] = (d.eff < args.collapse).mean()
++        # Collapse on the worst seed: one bad run is what a robust layout must avoid
++        row["collapse_rate_worst_seed"] = (d.seed_min / d.free_flow < args.collapse).mean()
++        for q, g in d.groupby(quart, observed=True):
++            row[f"collapse_{q}"] = (g.eff < args.collapse).mean()
++            row[f"truth_{q}"] = g.truth.mean()
++        best_flp = d.uniform_sp.idxmin()
++        row["truth_of_flp_best"] = d.truth[best_flp]
++        row["truth_best"] = d.truth.max()
++        row["flp_rank_of_truth_best"] = int((d.uniform_sp < d.uniform_sp[d.truth.idxmax()]).sum()) + 1
++        summary.append(row)
++
++    summary = pd.DataFrame(summary)
++    summary.to_csv(os.path.join(out_dir, "flp_summary.csv"), index=False)
++    with pd.option_context("display.width", 200, "display.float_format", "{:.3f}".format):
++        print(summary.set_index("num_agents").T.to_string())
++
++    import matplotlib
++    matplotlib.use("Agg")
++    import matplotlib.pyplot as plt
++    fig, axes = plt.subplots(1, len(data), figsize=(5 * len(data), 4.2), sharex=True)
++    colors = {"R": "tab:gray", "G": "tab:red", "N": "tab:blue"}
++    for ax, (n, d) in zip(np.atleast_1d(axes), data.items()):
++        for src, g in d.groupby("source"):
++            ax.scatter(g.uniform_sp, g.truth, s=6, alpha=0.5, c=colors.get(src, "k"), label=src)
++        xs = np.linspace(d.uniform_sp.min(), d.uniform_sp.max(), 100)
++        ax.plot(xs, n / xs, "k--", lw=1, label="free flow N/d")
++        tau = stats.kendalltau(-d.uniform_sp, d.truth).statistic
++        ax.set_title(f"{n} agents  (tau = {tau:.2f})")
++        ax.set_xlabel("mean induct-eject distance (uniform_sp)")
++        ax.set_ylabel("throughput (RHCR, mean of seeds)")
++        ax.legend(fontsize=8, markerscale=2)
++    fig.tight_layout()
++    fig.savefig(os.path.join(out_dir, "flp_scatter.png"), dpi=130)
++    print(f"\nSaved: {out_dir}/flp_costs.csv, flp_summary.csv, flp_scatter.png")
++
++
++if __name__ == "__main__":
++    main()
+--- /dev/null	2026-10-20 15:25:49.136534108 +0900
++++ bench/run_step2_a2.sh	2026-10-28 14:22:55.996731473 +0900
+@@ -0,0 +1,22 @@
++#!/bin/bash
++# Step 2 / A2: GA with the classical FLP objective vs GA with the CNN surrogate
++# (30 agents). Same GA settings and GA seeds; the best layouts are then
++# re-evaluated with RHCR (PBS, 1000 steps, seeds 1-5) at 10/30/50 agents
++# through bench/build_benchmark.py evaluate (bench/data/a2).
++cd "$(dirname "$0")/.."
++P=/home/suzlab/miniconda3/bin/python
++OUT=result_step2
++COMMON="--pop_size 100 --generations 500 --disable_cache"
++mkdir -p $OUT
++for s in 1 2 3 4 5; do
++  $P run_ga.py $COMMON --metric flow_cost --seed $s --output_dir $OUT/flp_s$s > $OUT/flp_s$s.log 2>&1 &
++done
++wait
++echo "flp GA done $(date +%T)"
++for s in 1 2 3 4 5; do
++  CUDA_VISIBLE_DEVICES="" $P run_ga.py $COMMON --metric throughput --use_surrogate --num_agents 30 \
++    --solver PBS --seed $s --output_dir $OUT/sur30_s$s > $OUT/sur30_s$s.log 2>&1 &
++done
++wait
++echo "surrogate GA done $(date +%T)"
++echo "=== step2 GA all done ==="
+--- /dev/null	2026-10-20 15:25:49.136534108 +0900
++++ bench/plot_layouts.py	2026-10-28 14:53:01.015153439 +0900
+@@ -0,0 +1,68 @@
++"""Draw benchmark layouts side by side (obstacles, Induct and Eject cells).
++
++Example:
++  python bench/plot_layouts.py --bench_dir bench/data/a2 --ids flp_s1 flp_s2 sur30_s1 sur30_s2 \
++      --summary bench/data/a2/summary.csv --out bench/data/a2/layouts.png
++"""
++
++import argparse
++import json
++import os
++import sys
++
++import numpy as np
++import pandas as pd
++
++PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++sys.path.insert(0, PROJECT_ROOT)
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++
++import src.facility as facility
++from build_benchmark import build_layout_info, str_to_genes
++from src.flow_cost import station_cells
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    parser.add_argument("--bench_dir", required=True)
++    parser.add_argument("--ids", nargs="+", required=True)
++    parser.add_argument("--summary", default=None,
++                        help="CSV indexed by layout_id; columns mean10/mean30/mean50/uniform_sp go in the titles")
++    parser.add_argument("--out", required=True)
++    args = parser.parse_args()
++
++    with open(os.path.join(args.bench_dir, "meta.json")) as f:
++        meta = json.load(f)["args"]
++    facilities = facility.load_facilities_from_file(meta["facilities"])
++    flow = facility.load_flow_pair_from_file(meta["flows"])
++    layouts = pd.read_csv(os.path.join(args.bench_dir, "layouts.csv"), dtype=str).set_index("layout_id")
++    summary = pd.read_csv(args.summary, index_col=0) if args.summary else None
++
++    import matplotlib
++    matplotlib.use("Agg")
++    import matplotlib.pyplot as plt
++    fig, axes = plt.subplots(1, len(args.ids), figsize=(3.3 * len(args.ids), 3.8))
++    for ax, lid in zip(np.atleast_1d(axes), args.ids):
++        info = build_layout_info(facilities, flow, str_to_genes(layouts.genes[lid]))
++        grid = np.zeros(info["grid_size"])
++        for cell in info["obstacles"]:
++            grid[cell] = 1
++        ax.imshow(grid.T, origin="lower", cmap="Greys", vmin=0, vmax=1.6)
++        inducts, ejects = station_cells(info)
++        ax.scatter([c[0] for c in inducts], [c[1] for c in inducts], marker="o", c="tab:green", s=22, label="Induct")
++        ax.scatter([c[0] for c in ejects], [c[1] for c in ejects], marker="s", c="tab:orange", s=22, label="Eject")
++        title = lid
++        if summary is not None and lid in summary.index:
++            s = summary.loc[lid]
++            title += f"\nd={s.uniform_sp:.2f}  TP10/30/50 = {s.mean10:.2f}/{s.mean30:.2f}/{s.mean50:.2f}"
++        ax.set_title(title, fontsize=8)
++        ax.set_xticks([])
++        ax.set_yticks([])
++    np.atleast_1d(axes)[0].legend(fontsize=7, loc="upper left", bbox_to_anchor=(0, -0.02), ncol=2)
++    fig.tight_layout()
++    fig.savefig(args.out, dpi=130)
++    print(f"Saved: {args.out}")
++
++
++if __name__ == "__main__":
++    main()

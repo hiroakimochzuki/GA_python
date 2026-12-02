@@ -1,0 +1,166 @@
+--- changelog/orig_20261119/analyze_seedvar.py	2026-11-19 11:29:11.279612735 +0900
++++ bench/analyze_seedvar.py	2026-11-19 11:29:11.295612702 +0900
+@@ -15,6 +15,18 @@
+   collapse.csv   per (N, layout, seed): runs whose late throughput collapsed
+   reference.csv  per (N, layout): reference throughputs
+ 
++A run either keeps flowing at a steady rate or stalls for good (a deadlock:
++no task is finished any more; none recovered in 10000 steps). Hence also:
++
++  stall.csv        per (N, layout, seed): stalled (no task finished in steps
++                   9900-10000) and stall_step (first checkpoint from which the
++                   count no longer changes)
++  survival.csv     per (N, layout, T): fraction of runs stalled by step T
++  flow_curve.csv   as curve.csv, flowing runs only
++  flow_error.csv   per (N, layout, T, k, warm): error of the mean of k flowing
++                   runs, each measured over steps warm..T, against the steady
++                   rate of the held-out flowing runs
++
+ Reference ("the layout's own throughput"): mean over the held-out seeds of the
+ throughput over steps 1000-10000 (warm-up excluded). Errors use random subsets
+ of k seeds; the reference of each draw is computed from the other seeds only.
+@@ -24,7 +36,7 @@
+ import pandas as pd
+ 
+ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+-TS = [50, 100, 200, 300, 500, 700, 1000, 1500, 2000, 3000, 5000, 7000, 10000]
++TS = [50, 100, 200, 300, 500, 700, 1000, 1500, 2000, 3000, 4000, 5000, 7000, 10000]
+ KS = [1, 2, 3, 5, 10, 20, 50]
+ WARM = 1000
+ WIN = 500
+@@ -42,6 +54,50 @@
+     return tab, status, r
+ 
+ 
++def stall_of(steps, m):
++    idx = {t: j for j, t in enumerate(steps)}
++    final = m[:, -1]
++    stalled = m[:, idx[9900]] == final
++    first = np.array([steps[np.argmax(row == row[-1])] for row in m])
++    return stalled, np.where(stalled, first, np.nan)
++
++
++def flow_tables(n, lid, seeds, steps, m, rng, draws):
++    idx = {t: j for j, t in enumerate(steps)}
++    stalled, st = stall_of(steps, m)
++    stall = [dict(N=n, layout=lid, seed=s, stalled=bool(a), stall_step=b, tasks10000=m[i, -1])
++             for i, (s, a, b) in enumerate(zip(seeds, stalled, st))]
++    surv = [dict(N=n, layout=lid, T=t, n=len(seeds), stalled_by=float(np.mean(st <= t)),
++                 n_stalled_by=int(np.sum(st <= t))) for t in steps]
++    f = m[~stalled]
++    fc, fe = [], []
++    if len(f) < 12:
++        return stall, surv, fc, fe
++    tp = f / steps
++    for j, t in enumerate(steps):
++        x = tp[:, j]
++        fc.append(dict(N=n, layout=lid, T=t, n=len(x), mean=x.mean(), sd=x.std(ddof=1),
++                       cv=x.std(ddof=1) / x.mean(), p05=np.quantile(x, .05), p95=np.quantile(x, .95)))
++    ss = (f[:, idx[10000]] - f[:, idx[WARM]]) / (10000 - WARM)
++    S = len(f)
++    for k in KS:
++        if S - k < 10:
++            continue
++        picks = np.array([rng.permutation(S) for _ in range(draws)])
++        sub, rest = picks[:, :k], picks[:, k:]
++        ref = ss[rest].mean(1)
++        for warm in (0, 200, 500):
++            lo = f[:, idx[warm]] if warm else 0
++            for t in TS:
++                if t <= warm:
++                    continue
++                est = ((f[:, idx[t]] - lo) / (t - warm))[sub].mean(1)
++                rel = (est - ref) / ref
++                fe.append(dict(N=n, layout=lid, T=t, k=k, warm=warm, cost_steps=k * t, rel_bias=rel.mean(),
++                               rel_rmse=np.sqrt((rel ** 2).mean()), rel_p95=np.quantile(np.abs(rel), .95)))
++    return stall, surv, fc, fe
++
++
+ def main():
+     ap = argparse.ArgumentParser()
+     ap.add_argument("--dir", default=os.path.join(ROOT, "bench/data/seedvar"))
+@@ -49,6 +105,7 @@
+     args = ap.parse_args()
+     rng = np.random.default_rng(0)
+     curve, window, error, rank, coll, refs, walls = [], [], [], [], [], [], []
++    stall, surv, fcurve, ferr = [], [], [], []
+     for d in sorted(glob.glob(os.path.join(args.dir, "a*"))):
+         if not os.path.exists(os.path.join(d, "results.csv")):
+             continue
+@@ -64,6 +121,8 @@
+             m = np.array([[tab[(lid, s)][t] for t in steps] for s in seeds])  # tasks by step
+             steps = np.array(steps)
+             mats[lid] = (seeds, steps, m)
++            for acc, part in zip((stall, surv, fcurve, ferr), flow_tables(n, lid, seeds, steps, m, rng, args.draws)):
++                acc.extend(part)
+             nfail = sum(1 for (l, s), st in status.items() if l == lid and st != "ok")
+             w = raw[(raw.layout_id == lid) & (raw.target_step == 10000)].wall_seconds
+             walls.append(dict(N=n, layout=lid, n_seeds=len(seeds), n_failed=nfail,
+@@ -146,6 +205,8 @@
+     pd.DataFrame(rank).to_csv(os.path.join(out, "rank.csv"), index=False)
+     pd.DataFrame(coll).to_csv(os.path.join(out, "collapse.csv"), index=False)
+     pd.DataFrame(refs).merge(pd.DataFrame(walls), on=["N", "layout"]).to_csv(os.path.join(out, "reference.csv"), index=False)
++    for name, rows in (("stall", stall), ("survival", surv), ("flow_curve", fcurve), ("flow_error", ferr)):
++        pd.DataFrame(rows).to_csv(os.path.join(out, name + ".csv"), index=False)
+     print(pd.DataFrame(refs).merge(pd.DataFrame(walls), on=["N", "layout"]).round(4).to_string())
+     print("collapsed runs:", len(coll))
+ 
+--- /dev/null	2026-11-16 13:18:16.712015141 +0900
++++ bench/data/seedvar/report/build_seedvar_report.py	2026-11-19 11:31:43.597300032 +0900
+@@ -0,0 +1,56 @@
++"""Build the seed-variance report page: template.html + data from bench/data/seedvar.
++
++  python bench/data/seedvar/report/build_seedvar_report.py [out.html]
++"""
++import json, os, sys
++import numpy as np
++import pandas as pd
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++D = os.path.dirname(HERE)
++ORDER = ["mNfes_30_s5_g499", "RHCR_s2_g499", "R01707", "mNfok_30_s1_g300", "R01691", "R01615"]
++SEL = [50, 100, 150, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1200, 1500, 2000, 2500, 3000, 3500, 4000,
++       4500, 5000, 5500, 6000, 6500, 7000, 7500, 8000, 8500, 9000, 9500, 10000]
++
++r = pd.read_csv(os.path.join(D, "a30/results.csv"))
++P = r.pivot_table(index=["layout_id", "rhcr_seed"], columns="target_step", values="completed_tasks")
++st = pd.read_csv(os.path.join(D, "stall.csv")).set_index(["layout", "seed"])
++wall = r[r.target_step == 10000].groupby("layout_id").wall_seconds.mean()
++out = {"steps": SEL, "layouts": {}, "stats": {}}
++for lid in ORDER:
++    g = P.loc[lid]
++    s = st.loc[lid].reindex(g.index)
++    stl = s.stalled.values.astype(bool)
++    out["layouts"][lid] = {"tp": np.round(g[SEL].values / np.array(SEL), 3).tolist(), "stalled": stl.tolist()}
++    ss = (g[10000] - g[1000]) / 9000
++    f = ~stl
++    out["stats"][lid] = dict(
++        n=len(g), n_stalled=int(stl.sum()),
++        flow_mean=float(ss[f].mean()) if f.sum() else None,
++        flow_sd=float(ss[f].std(ddof=1)) if f.sum() > 1 else None,
++        stall_median=float(np.nanmedian(s.stall_step.values)) if stl.any() else None,
++        stall_min=float(np.nanmin(s.stall_step.values)) if stl.any() else None,
++        old_truth=float((g.loc[1:5, 1000] / 1000).mean()),
++        tp1000_mean=float((g[1000] / 1000).mean()), tp10000_mean=float((g[10000] / 10000).mean()),
++        seed1_tp1000=float(g.loc[1, 1000] / 1000), seed1_rank=int((g[1000] > g.loc[1, 1000]).sum()) + 1,
++        wall=float(wall[lid]))
++sv = pd.read_csv(os.path.join(D, "survival.csv"))
++out["survival"] = {lid: sv[sv.layout == lid][["T", "stalled_by"]].round(4).values.tolist() for lid in ORDER}
++fe = pd.read_csv(os.path.join(D, "flow_error.csv"))
++stable = fe[fe.layout.isin(["mNfes_30_s5_g499", "RHCR_s2_g499", "R01707"])]
++agg = stable.groupby(["warm", "k", "T"]).agg(p95=("rel_p95", "mean"), bias=("rel_bias", "mean")).reset_index()
++out["err"] = agg.round(5).values.tolist()
++fc = pd.read_csv(os.path.join(D, "flow_curve.csv"))
++out["flow_curve"] = fc[["layout", "T", "mean", "cv"]].round(5).values.tolist()
++rk = pd.read_csv(os.path.join(D, "rank.csv"))
++rk = rk[(rk.a == "mNfes_30_s5_g499") & (rk.b == "RHCR_s2_g499") & (~rk.paired)]
++out["rank"] = rk[["k", "T", "p_correct"]].round(4).values.tolist()
++out["rank_diff"] = float(rk.ref_diff.iloc[0])
++
++html = open(os.path.join(HERE, "template.html"), encoding="utf-8").read()
++html = html.replace("__DATA__", json.dumps(out, separators=(",", ":")))
++dst = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "index.html")
++open(dst, "w", encoding="utf-8").write(html)
++print(dst, len(html))
++for k, v in out["stats"].items():
++    print(k, {a: (round(b, 4) if isinstance(b, float) else b) for a, b in v.items()})

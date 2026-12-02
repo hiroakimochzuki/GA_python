@@ -1,0 +1,16 @@
+--- changelog/orig_20261108/train_stage1_multiN.py	2026-11-08 12:49:08.564203522 +0900
++++ train/train_stage1_multiN.py	2026-11-08 12:49:14.179256929 +0900
+@@ -317,9 +317,11 @@
+     final = evaluate()
+ 
+     model_path = os.path.join(PROJECT_ROOT, "model", f"{args.name}_heatmap_predictor.keras")
+-    model.save(model_path)
++    # Without FiLM the N input is not connected to the outputs, and Keras cannot
++    # load such a model; save the image-only model instead (agents_input false).
++    (model if args.film else keras.Model(model.inputs[0], model.outputs, name=model.name)).save(model_path)
+     meta = {
+-        "agents_input": True,
++        "agents_input": bool(args.film),
+         "source": f"train/train_stage1_multiN.py: Stage 1 with the number of agents as an input"
+                   f"{' (FiLM)' if args.film else ' (no FiLM: N is ignored)'}, trained on the heatmaps of "
+                   f"{args.data} at N={args.agents}, RHCR seed {args.rhcr_seed}, 1000 steps"

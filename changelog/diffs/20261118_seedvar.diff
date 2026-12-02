@@ -1,0 +1,245 @@
+--- /dev/null	2026-11-16 13:18:16.712015141 +0900
++++ bench/seedvar_layouts.py	2026-11-18 12:07:06.482677596 +0900
+@@ -0,0 +1,43 @@
++"""Write the layouts of the RHCR seed-variance study (bench/data/seedvar/a30/).
++
++Six layouts evaluated at 30 agents, taken from existing benchmarks (all with
++facilities_2_3 / flows_2_3). In brackets: mean and sd over RHCR seeds 1-5 at
++1000 steps in those benchmarks.
++  mNfes_30_s5_g499   surrogate GA (mNfes, 30 agents) final best   [2.697, 0.011]
++  RHCR_s2_g499       RHCR-fitness GA (30 agents) final best        [2.668, 0.038]
++  R01707             random layout, 90th percentile of random      [2.208, 0.020]
++  R01691             random layout, median of random               [1.612, 0.134]
++  R01615             random layout, median, one seed collapsed     [1.613, 0.857]
++  mNfok_30_s1_g300   GA layout, one seed collapsed                 [2.097, 1.074]
++Run evaluation afterwards with bench/build_benchmark.py evaluate (bench/run_seedvar.sh).
++
++  python bench/seedvar_layouts.py
++"""
++import argparse, csv, os, shutil
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++LAYOUTS = [("step4", "mNfes_30_s5_g499"), ("step4", "RHCR_s2_g499"), ("v1", "R01707"),
++           ("v1", "R01691"), ("v1", "R01615"), ("step4", "mNfok_30_s1_g300")]
++FIELDS = ["layout_id", "source", "group_id", "parent_id", "origin", "genes"]
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--out_dir", default=os.path.join(ROOT, "bench/data/seedvar/a30"))
++    args = ap.parse_args()
++    os.makedirs(args.out_dir, exist_ok=True)
++    rows = []
++    for bench, lid in LAYOUTS:
++        with open(os.path.join(ROOT, "bench/data", bench, "layouts.csv")) as f:
++            row = next(r for r in csv.DictReader(f) if r["layout_id"] == lid)
++        rows.append({k: row[k] for k in FIELDS})
++    with open(os.path.join(args.out_dir, "layouts.csv"), "w", newline="") as f:
++        w = csv.DictWriter(f, fieldnames=FIELDS)
++        w.writeheader()
++        w.writerows(rows)
++    shutil.copyfile(os.path.join(ROOT, "bench/data/step4/meta.json"), os.path.join(args.out_dir, "meta.json"))
++    print(args.out_dir, [r["layout_id"] for r in rows])
++
++
++if __name__ == "__main__":
++    main()
+--- /dev/null	2026-11-16 13:18:16.712015141 +0900
++++ bench/run_seedvar.sh	2026-11-18 12:07:19.370701333 +0900
+@@ -0,0 +1,39 @@
++#!/bin/bash
++# RHCR seed-variance study: 30 agents, 6 layouts x RHCR seeds 1..100 x 10000 steps.
++# Starts now with W_EARLY workers on the cores the 60-agent RHCR GA leaves free;
++# once that GA is gone, restarts with W_FULL workers (evaluate resumes: rows already
++# in results.csv are skipped; a killed run is simply redone). Then analyses.
++#   nohup bash bench/run_seedvar.sh > bench/data/seedvar/run.log 2>&1 &
++cd /home/suzlab/search/GA_python
++PY=/home/suzlab/miniconda3/bin/python
++export CUDA_VISIBLE_DEVICES=""
++D=bench/data/seedvar/a30
++CK="$(seq 50 50 950) $(seq 1000 100 9900)"
++SEEDS="$(seq 1 ${NSEEDS:-100})"
++ga_running() { pgrep -f "output_dir result_rhcr_ga/rhcr_a60_s1" > /dev/null; }
++ev() {  # workers
++    $PY bench/build_benchmark.py evaluate --out_dir $D --agents 30 --seeds $SEEDS \
++        --target_step 10000 --checkpoints $CK --timeout 7200 --workers $1 >> bench/data/seedvar/evaluate_a30.log 2>&1
++}
++$PY bench/seedvar_layouts.py
++if ga_running; then
++    echo "$(date '+%F %T') GA running: ${W_EARLY:-2} workers"
++    ev ${W_EARLY:-2} &
++    EVPID=$!
++    while ga_running && kill -0 $EVPID 2> /dev/null; do sleep 60; done
++    if kill -0 $EVPID 2> /dev/null; then
++        echo "$(date '+%F %T') GA done: restarting with ${W_FULL:-26} workers"
++        PYPID=$(pgrep -P $EVPID -f build_benchmark.py)
++        PYPID=${PYPID:-$EVPID}
++        kill -STOP $PYPID
++        for c in $(pgrep -P $PYPID); do kill -9 $c; done
++        kill -9 $PYPID
++        wait $EVPID 2> /dev/null
++        ev ${W_FULL:-26}
++    fi
++else
++    ev ${W_FULL:-26}
++fi
++echo "$(date '+%F %T') evaluation done"
++$PY bench/analyze_seedvar.py > bench/data/seedvar/analyze.log 2>&1
++echo "$(date '+%F %T') all done"
+--- /dev/null	2026-11-16 13:18:16.712015141 +0900
++++ bench/analyze_seedvar.py	2026-11-18 12:07:40.756738258 +0900
+@@ -0,0 +1,154 @@
++"""RHCR seed variance of one layout, as a function of the simulated steps.
++
++Reads bench/data/seedvar/a<N>/results.csv (bench/build_benchmark.py evaluate
++with --target_step 10000 and checkpoints; one row per (layout, seed, step),
++completed_tasks = tasks finished by that step). Writes to bench/data/seedvar/:
++
++  curve.csv      per (N, layout, T): mean / sd / cv / quantiles over seeds of
++                 the throughput tasks(T)/T
++  window.csv     per (N, layout, window of 500 steps): mean / sd over seeds of
++                 the throughput inside the window (warm-up, stationarity)
++  error.csv      per (N, layout, T, k): error of the mean of k seeds at T steps
++                 against the reference (rmse, p95 of |error|, relative to ref)
++  rank.csv       per (N, pair of layouts, T, k): P(the k-seed, T-step means
++                 order the pair as the references do)
++  collapse.csv   per (N, layout, seed): runs whose late throughput collapsed
++  reference.csv  per (N, layout): reference throughputs
++
++Reference ("the layout's own throughput"): mean over the held-out seeds of the
++throughput over steps 1000-10000 (warm-up excluded). Errors use random subsets
++of k seeds; the reference of each draw is computed from the other seeds only.
++"""
++import argparse, glob, itertools, os
++import numpy as np
++import pandas as pd
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++TS = [50, 100, 200, 300, 500, 700, 1000, 1500, 2000, 3000, 5000, 7000, 10000]
++KS = [1, 2, 3, 5, 10, 20, 50]
++WARM = 1000
++WIN = 500
++
++
++def load(d):
++    r = pd.read_csv(os.path.join(d, "results.csv"))
++    r = r[r.sim_time == 10000]
++    tab = {}
++    status = {}
++    for (lid, s), g in r.groupby(["layout_id", "rhcr_seed"]):
++        status[(lid, s)] = g.status.iloc[0]
++        if (g.status == "ok").all():
++            tab[(lid, s)] = g.set_index("target_step").completed_tasks.astype(float)
++    return tab, status, r
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--dir", default=os.path.join(ROOT, "bench/data/seedvar"))
++    ap.add_argument("--draws", type=int, default=4000)
++    args = ap.parse_args()
++    rng = np.random.default_rng(0)
++    curve, window, error, rank, coll, refs, walls = [], [], [], [], [], [], []
++    for d in sorted(glob.glob(os.path.join(args.dir, "a*"))):
++        if not os.path.exists(os.path.join(d, "results.csv")):
++            continue
++        n = int(os.path.basename(d)[1:])
++        tab, status, raw = load(d)
++        layouts = list(pd.read_csv(os.path.join(d, "layouts.csv")).layout_id)
++        mats = {}
++        for lid in layouts:
++            seeds = sorted(s for (l, s) in tab if l == lid)
++            if len(seeds) < 2:
++                continue
++            steps = sorted(tab[(lid, seeds[0])].index)
++            m = np.array([[tab[(lid, s)][t] for t in steps] for s in seeds])  # tasks by step
++            steps = np.array(steps)
++            mats[lid] = (seeds, steps, m)
++            nfail = sum(1 for (l, s), st in status.items() if l == lid and st != "ok")
++            w = raw[(raw.layout_id == lid) & (raw.target_step == 10000)].wall_seconds
++            walls.append(dict(N=n, layout=lid, n_seeds=len(seeds), n_failed=nfail,
++                              wall_mean=w.mean(), wall_max=w.max()))
++            tp = m / steps
++            for j, t in enumerate(steps):
++                x = tp[:, j]
++                curve.append(dict(N=n, layout=lid, T=t, n=len(x), mean=x.mean(), sd=x.std(ddof=1),
++                                  cv=x.std(ddof=1) / x.mean() if x.mean() > 0 else np.nan, median=np.median(x),
++                                  min=x.min(), p05=np.quantile(x, .05), p95=np.quantile(x, .95), max=x.max()))
++            idx = {t: j for j, t in enumerate(steps)}
++            for a in range(0, 10000, WIN):
++                lo = m[:, idx[a]] if a else 0
++                x = (m[:, idx[a + WIN]] - lo) / WIN
++                window.append(dict(N=n, layout=lid, start=a, end=a + WIN, mean=x.mean(), sd=x.std(ddof=1),
++                                   min=x.min(), max=x.max()))
++            ss = (m[:, idx[10000]] - m[:, idx[WARM]]) / (10000 - WARM)    # per-seed steady rate
++            med = np.median(ss)
++            late = (m[:, idx[10000]] - m[:, idx[9500]]) / 500
++            for s, v, lt in zip(seeds, ss, late):
++                if lt < 0.5 * med or v < 0.8 * med:
++                    # first window whose rate falls under half the median rate
++                    wr = np.diff(np.concatenate([[0], m[seeds.index(s), [idx[a] for a in range(WIN, 10001, WIN)]]])) / WIN
++                    first = next((a for a, r_ in zip(range(0, 10000, WIN), wr) if r_ < 0.5 * med), None)
++                    coll.append(dict(N=n, layout=lid, seed=s, steady=v, late=lt, median_steady=med,
++                                     first_low_window=first, tp1000=tp[seeds.index(s), idx[1000]],
++                                     tp10000=tp[seeds.index(s), idx[10000]]))
++            refs.append(dict(N=n, layout=lid, n=len(seeds), ref_steady=ss.mean(), sd_steady=ss.std(ddof=1),
++                             ref_tp10000=tp[:, idx[10000]].mean(), ref_tp1000=tp[:, idx[1000]].mean(),
++                             median_steady=med))
++        # error of k-seed means (reference from held-out seeds)
++        for lid, (seeds, steps, m) in mats.items():
++            idx = {t: j for j, t in enumerate(steps)}
++            S = len(seeds)
++            ss = (m[:, idx[10000]] - m[:, idx[WARM]]) / (10000 - WARM)
++            for k in KS:
++                if S - k < 10:
++                    continue
++                picks = np.array([rng.permutation(S) for _ in range(args.draws)])
++                sub, rest = picks[:, :k], picks[:, k:]
++                ref = ss[rest].mean(1)
++                for t in TS:
++                    est = (m[:, idx[t]] / t)[sub].mean(1)
++                    e = est - ref
++                    rel = e / ref
++                    error.append(dict(N=n, layout=lid, T=t, k=k, cost_steps=k * t, bias=e.mean(),
++                                      rmse=np.sqrt((e ** 2).mean()), p95_abs=np.quantile(np.abs(e), .95),
++                                      rel_rmse=np.sqrt((rel ** 2).mean()), rel_p95=np.quantile(np.abs(rel), .95),
++                                      rel_bias=rel.mean()))
++        # ranking of layout pairs
++        for a_, b_ in itertools.combinations(list(mats), 2):
++            sa, st, ma = mats[a_]
++            sb, _, mb = mats[b_]
++            common = sorted(set(sa) & set(sb))
++            ia = [sa.index(s) for s in common]
++            ib = [sb.index(s) for s in common]
++            idx = {t: j for j, t in enumerate(st)}
++            ma, mb = ma[ia], mb[ib]
++            S = len(common)
++            ssa = (ma[:, idx[10000]] - ma[:, idx[WARM]]) / (10000 - WARM)
++            ssb = (mb[:, idx[10000]] - mb[:, idx[WARM]]) / (10000 - WARM)
++            diff = ssa.mean() - ssb.mean()
++            se = np.sqrt(ssa.var(ddof=1) / S + ssb.var(ddof=1) / S)
++            for k in KS:
++                if k > S:
++                    continue
++                for paired in (True, False):
++                    pa = np.array([rng.permutation(S)[:k] for _ in range(args.draws)])
++                    pb = pa if paired else np.array([rng.permutation(S)[:k] for _ in range(args.draws)])
++                    for t in TS:
++                        ea = (ma[:, idx[t]] / t)[pa].mean(1)
++                        eb = (mb[:, idx[t]] / t)[pb].mean(1)
++                        p = np.mean(np.sign(ea - eb) == np.sign(diff))
++                        rank.append(dict(N=n, a=a_, b=b_, ref_diff=diff, ref_diff_se=se, paired=paired, k=k,
++                                         T=t, p_correct=p))
++    out = args.dir
++    pd.DataFrame(curve).to_csv(os.path.join(out, "curve.csv"), index=False)
++    pd.DataFrame(window).to_csv(os.path.join(out, "window.csv"), index=False)
++    pd.DataFrame(error).to_csv(os.path.join(out, "error.csv"), index=False)
++    pd.DataFrame(rank).to_csv(os.path.join(out, "rank.csv"), index=False)
++    pd.DataFrame(coll).to_csv(os.path.join(out, "collapse.csv"), index=False)
++    pd.DataFrame(refs).merge(pd.DataFrame(walls), on=["N", "layout"]).to_csv(os.path.join(out, "reference.csv"), index=False)
++    print(pd.DataFrame(refs).merge(pd.DataFrame(walls), on=["N", "layout"]).round(4).to_string())
++    print("collapsed runs:", len(coll))
++
++
++if __name__ == "__main__":
++    main()

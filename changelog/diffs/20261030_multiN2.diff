@@ -1,0 +1,133 @@
+--- a/train/train_stage2_multiN.py
++++ b/train/train_stage2_multiN.py
+@@ -18,6 +18,10 @@
+ by the quadratic through them (exact for three values of N), so the network
+ only learns the order inside an N and the N-dependent shape on top.
+ 
++With --film, N also modulates the CNN features: after each of the three conv
++blocks, x <- x * (1 + gamma(e)) + beta(e) per channel (FiLM), with gamma/beta
++Dense layers that start at zero (so the start is again the single-N model).
++
+ Data: RHCR labels at several N from benchmark-format directories (layouts.csv
+ + results.csv), e.g. bench/data/ga_train. Layouts whose group_id matches
+ --holdout are kept for validation. Train with one N (--agents 10) for a
+@@ -112,7 +116,7 @@
+     return np.pad(c, (0, 3 - len(c)))
+ 
+ 
+-def build_model(keras, layers, H, W, C, mean_coef, std_coef, base_ch=32):
++def build_model(keras, layers, H, W, C, mean_coef, std_coef, base_ch=32, film=False):
+     from src.surrogate_models import ReflectionPadding2D
+ 
+     def conv_block(x, filters):
+@@ -123,17 +127,28 @@
+             x = layers.Activation('relu')(x)
+         return x
+ 
++    def film_block(x, e, filters, i):
++        # x * (1 + gamma(e)) + beta(e), gamma = beta = 0 at the start
++        gamma = layers.Dense(filters, kernel_initializer="zeros", name=f"film{i}_gamma")(e)
++        beta = layers.Dense(filters, kernel_initializer="zeros", name=f"film{i}_beta")(e)
++        scale = layers.Reshape((1, 1, filters))(layers.Rescaling(1.0, offset=1.0)(gamma))
++        x = layers.Multiply()([x, scale])
++        return layers.Add()([x, layers.Reshape((1, 1, filters))(beta)])
++
+     x_in = keras.Input(shape=(H, W, C), name="combined_input")
+     n_in = keras.Input(shape=(1,), name="num_agents")
+-    x = conv_block(x_in, base_ch)
+-    x = layers.MaxPooling2D(2)(x)
+-    x = conv_block(x, base_ch * 2)
+-    x = layers.MaxPooling2D(2)(x)
+-    x = conv_block(x, base_ch * 4)
+-    f = layers.GlobalAveragePooling2D()(x)
+-
+     n = layers.Rescaling(1.0 / N_SCALE, offset=-N_CENTER / N_SCALE, name="n_scaled")(n_in)
+     e = layers.Dense(32, activation="relu", name="n_embed")(n)
++
++    x = x_in
++    for i, filters in enumerate([base_ch, base_ch * 2, base_ch * 4]):
++        if i:
++            x = layers.MaxPooling2D(2)(x)
++        x = conv_block(x, filters)
++        if film:
++            x = film_block(x, e, filters, i)
++    f = layers.GlobalAveragePooling2D()(x)
++
+     h = layers.Add()([layers.Dense(256, name="fc1")(f), layers.Dense(256, kernel_initializer="zeros", name="fc1_n")(e)])
+     h = layers.Activation("relu")(h)
+     h = layers.Dropout(0.3)(h)
+@@ -216,6 +231,8 @@
+     parser.add_argument("--weight_decay", type=float, default=0.05)
+     parser.add_argument("--warmup_epochs", type=int, default=2)
+     parser.add_argument("--seed", type=int, default=0)
++    parser.add_argument("--film", action="store_true",
++                        help="Also let N modulate the CNN features after each conv block (FiLM, zero-initialized)")
+     args = parser.parse_args()
+ 
+     os.environ["CUDA_VISIBLE_DEVICES"] = ""  # the GPU's cuDNN fails to initialize
+@@ -239,7 +256,7 @@
+         print(f"  N={int(n)}: train label mean={m:.4f} std={s:.4f}")
+ 
+     H, W, C = x.shape[1:]
+-    model = build_model(keras, layers, H, W, C, mean_coef, std_coef)
++    model = build_model(keras, layers, H, W, C, mean_coef, std_coef, film=args.film)
+     if args.init_from_model:
+         print(f"Copied {copy_pretrained(keras, model, args.init_from_model)} layers from {args.init_from_model}")
+ 
+--- a/bench/run_multiN_ga.sh
++++ b/bench/run_multiN_ga.sh
+@@ -3,15 +3,19 @@
+ # 500 generations, random mutation, GA seeds 1-5) with Stage 2 = mN_cond, which
+ # takes the number of agents as an input. The objective is the predicted
+ # throughput at --num_agents 10, 30 or 50. 15 runs in parallel.
++# Usage: bash bench/run_multiN_ga.sh [MODEL_NAME [TAG]]  (default: mN_cond, mN)
++#   e.g. bash bench/run_multiN_ga.sh mN2_cond mN2  -> result_multiN/mN2_a{N}_s*
+ cd "$(dirname "$0")/.."
+ P=/home/suzlab/miniconda3/bin/python
+ OUT=result_multiN
+-COMMON="--pop_size 100 --generations 500 --disable_cache --use_surrogate --solver PBS --metric throughput --throughput_model model/mN_cond_throughput_predictor.keras"
++MODEL=${1:-mN_cond}
++TAG=${2:-mN}
++COMMON="--pop_size 100 --generations 500 --disable_cache --use_surrogate --solver PBS --metric throughput --throughput_model model/${MODEL}_throughput_predictor.keras"
+ mkdir -p $OUT
+ for n in 10 30 50; do
+   for s in 1 2 3 4 5; do
+-    CUDA_VISIBLE_DEVICES="" $P run_ga.py $COMMON --num_agents $n --seed $s --output_dir $OUT/mN_a${n}_s$s > $OUT/mN_a${n}_s$s.log 2>&1 &
++    CUDA_VISIBLE_DEVICES="" $P run_ga.py $COMMON --num_agents $n --seed $s --output_dir $OUT/${TAG}_a${n}_s$s > $OUT/${TAG}_a${n}_s$s.log 2>&1 &
+   done
+ done
+ wait
+-echo "=== multiN GA runs done $(date +%T) ==="
++echo "=== multiN GA runs ($MODEL) done $(date +%T) ==="
+--- a/bench/analyze_step4.py
++++ b/bench/analyze_step4.py
+@@ -40,6 +40,14 @@
+     "mN10": "result_multiN/mN_a10_s*",
+     "mN30": "result_multiN/mN_a30_s*",
+     "mN50": "result_multiN/mN_a50_s*",
++    # Same, Stage 2 = mN2_cond (trained on the ~10k CNN training layouts + GA region at 10/30/50 agents)
++    "mN2_10": "result_multiN/mN2_a10_s*",
++    "mN2_30": "result_multiN/mN2_a30_s*",
++    "mN2_50": "result_multiN/mN2_a50_s*",
++    # Same, Stage 2 = mN2_film (N also modulates the CNN features)
++    "mNf_10": "result_multiN/mNf_a10_s*",
++    "mNf_30": "result_multiN/mNf_a30_s*",
++    "mNf_50": "result_multiN/mNf_a50_s*",
+ }
+ CHECKPOINTS = [10, 25, 50, 100, 200, 300, 400, 499]
+ 
+--- /dev/null
++++ b/train/run_multiN2b.sh
+@@ -0,0 +1,12 @@
++#!/bin/bash
++# mN2_cond lost ~0.05 Kendall tau at N=30 on the v1 GA-best layouts against the
++# 30-agent-only model trained on the same data (mN2_only30). Here N also
++# modulates the CNN features (--film, zero-initialized FiLM after each conv block),
++# so the shared conv features need not serve all N the same way.
++# Same data, split and start (s5_huber_ft) as mN2_cond.
++cd "$(dirname "$0")/.."
++P=/home/suzlab/miniconda3/bin/python
++D="--data bench/data/ga_train bench/data/trainset"
++mkdir -p train/runs
++CUDA_VISIBLE_DEVICES="" $P train/train_stage2_multiN.py --name mN2_film $D --agents 10 30 50 --epochs 40 --film \
++  > train/runs/mN2_film.log 2>&1 && echo "done mN2_film $(date +%T)" || echo "FAILED mN2_film $(date +%T)"

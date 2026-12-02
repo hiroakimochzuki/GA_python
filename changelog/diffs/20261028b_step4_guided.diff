@@ -1,0 +1,541 @@
+--- after-step2/src/ga.py
++++ src/ga.py
+@@ -3,6 +3,7 @@
+ import json
+ import time
+ import hashlib
++import math
+ from concurrent.futures import ThreadPoolExecutor, as_completed
+ import src.facility as facility
+ import src.discrete as discrete
+@@ -28,7 +29,8 @@
+                  stagnation_patience=None, enable_timeout=False, timeout_seconds=3600, num_agents=10, disable_cache=False, num_workers=1,
+                  use_surrogate=False, heatmap_model_path="model/heatmap_predictor.keras",
+                  throughput_model_path="model/throughput_predictor.keras", surrogate_batch_size=256,
+-                 stop_on_majority_wait=False, surrogate_step=None, rhcr_seed=0):
++                 stop_on_majority_wait=False, surrogate_step=None, rhcr_seed=0,
++                 mutation_mode="random", guide_eps=0.2, guide_candidates=4):
+         
+         self.seed = seed
+         if seed is not None and seed >= 0:
+@@ -65,6 +67,14 @@
+         self.disable_cache = disable_cache
+         self.num_workers = max(1, num_workers)
+         self.use_surrogate = use_surrogate
++        # Heatmap-guided mutation (src/guided_mutation.py); "random" is the original
++        self.mutation_mode = mutation_mode
++        self.guide_eps = guide_eps
++        self.guide_candidates = guide_candidates
++        self.guide_seconds = 0.0
++        self._guide_accept = 0.25  # running share of guided children that are valid
++        if mutation_mode != "random" and not use_surrogate:
++            raise ValueError("Guided mutation needs the surrogate's heatmaps (--use_surrogate).")
+         # The surrogate predicts completed tasks over the fixed horizon it was
+         # trained on, independent of current_target_step.
+         self.surrogate_step = surrogate_step if surrogate_step is not None else target_step
+@@ -396,6 +406,55 @@
+                     
+         return mutated
+ 
++    def _layout_info_or_none(self, genes):
++        poses = discrete.genes_to_grid_poses(genes)
++        if discrete.has_collision(self.facilities, poses):
++            return None
++        layout = discrete.to_continuous_layout(self.facilities, poses)
++        return mapf_problem.create_layout(layout, self.flow, discrete.CELL_SIZE)
++
++    def _fill_offspring_guided(self, selected, next_generation):
++        """Fill next_generation with crossover children mutated under the
++        heatmap guidance. Children are made in batches so that their conflict
++        maps (before mutation) come from one Stage 1 call."""
++        from src.guided_mutation import guided_mutate
++        failed_rounds = 0
++        while len(next_generation) < self.pop_size:
++            # Only a share of the children are valid layouts after mutation
++            # (about 1 in 10 for B1, 1 in 4 for B2), so draw enough for the
++            # running acceptance rate: one Stage 1 call per generation instead
++            # of many. Children are still taken in order, as in the random mutation.
++            need = self.pop_size - len(next_generation)
++            n_pairs = math.ceil(1.5 * need / (2 * self._guide_accept))
++            parents = [(random.choice(selected), random.choice(selected)) for _ in range(n_pairs)]
++            children = [c for p1, p2 in parents for c in self.crossover(p1, p2)]
++            infos = [self._layout_info_or_none(c) for c in children]
++            valid = [i for i, info in enumerate(infos) if info is not None]
++            conflict = [None] * len(children)
++            for i, cmap in zip(valid, self.evaluator.conflict_maps([infos[i] for i in valid])):
++                conflict[i] = cmap
++
++            added = False
++            tried = 0
++            for child, cmap in zip(children, conflict):
++                if len(next_generation) >= self.pop_size:
++                    break
++                tried += 1
++                child = guided_mutate(child, self.facilities, cmap, self.mutation_mode, self.pm_swap,
++                                      self.pm_pose, self.guide_eps, self.guide_candidates)
++                if self._layout_info_or_none(child) is not None:
++                    next_generation.append(child)
++                    added = True
++            accepted = len(next_generation) - (self.pop_size - need)
++            self._guide_accept = max(0.02, 0.5 * self._guide_accept + 0.5 * accepted / tried)
++            failed_rounds = 0 if added else failed_rounds + 1
++            if failed_rounds > 100:
++                # Same fallback as the random mutation: clone the parents
++                for p in parents[0]:
++                    if len(next_generation) < self.pop_size:
++                        next_generation.append(p.copy())
++                failed_rounds = 0
++
+     def _reevaluate_with_pbs(self, genes, gen):
+         """Re-evaluate a layout with pbs solver to record the actual task count."""
+         try:
+@@ -540,6 +599,12 @@
+             for k in range(min(self.elite_size, len(population))):
+                 next_generation.append(population[sorted_indices[k]].copy())
+                 
++            if self.mutation_mode != "random":
++                # Fills next_generation, so the loop below does nothing
++                guide_start = time.time()
++                self._fill_offspring_guided(selected, next_generation)
++                self.guide_seconds += time.time() - guide_start
++
+             attempts = 0
+             while len(next_generation) < self.pop_size:
+                 p1 = random.choice(selected)
+@@ -573,6 +638,8 @@
+             
+         total_time = time.time() - start_time
+         print(f"GA finished in {total_time:.2f}s. Best overall fitness: {best_overall_fitness:.4f}")
++        if self.mutation_mode != "random":
++            print(f"Guided offspring generation took {self.guide_seconds:.2f}s in total")
+         
+         best_genes_path = os.path.join(self.output_dir, "best_genes.txt")
+         with open(best_genes_path, 'w') as f:
+--- after-step2/run_ga.py
++++ run_ga.py
+@@ -81,6 +81,12 @@
+                         help="Surrogate inference batch size")
+     parser.add_argument("--stop_on_majority_wait", action="store_true",
+                         help="Stop RHCR when a majority of agents wait at the same timestep")
++    parser.add_argument("--mutation", type=str, choices=["random", "B1", "B2", "B2r"], default="random",
++                        help="Mutation: random (original), or heatmap-guided B1/B2/B2r (needs --use_surrogate; see src/guided_mutation.py)")
++    parser.add_argument("--guide_eps", type=float, default=0.2,
++                        help="Share of the uniform choice mixed into the guided facility choice")
++    parser.add_argument("--guide_candidates", type=int, default=4,
++                        help="Candidate moves per facility for B2/B2r")
+     parser.add_argument("--rhcr_seed", type=int, default=0,
+                         help="Random seed passed to RHCR (--seed); changes start locations and task assignment, so it is part of the cache key. 0 and 1 give the same run (glibc srand)")
+ 
+@@ -130,6 +136,7 @@
+         print(f"  Timeout (s):     {args.timeout_seconds}")
+     print(f"  Num Agents:      {args.num_agents}")
+     print(f"  RHCR Seed:       {args.rhcr_seed}")
++    print(f"  Mutation:        {args.mutation}")
+     print(f"  Cache Disabled:  {args.disable_cache}")
+     if not args.disable_cache:
+         print(f"  Cache File:      {args.cache_file}")
+@@ -179,12 +186,16 @@
+         stop_on_majority_wait=args.stop_on_majority_wait,
+         surrogate_step=args.surrogate_step,
+         rhcr_seed=args.rhcr_seed,
++        mutation_mode=args.mutation,
++        guide_eps=args.guide_eps,
++        guide_candidates=args.guide_candidates,
+     )
+ 
+     best_genes, best_fitness = ga.run()
+ 
+     save_run_config(run_config_path, args, {
+         "cache_context": ga.cache_context,
++        "guide_seconds": round(ga.guide_seconds, 2),
+         "started_at": started_at.isoformat(timespec="seconds"),
+         "finished_at": datetime.now().isoformat(timespec="seconds"),
+         "elapsed_seconds": round(time.time() - run_start, 2),
+--- changelog/orig_20261028/src/surrogate.py	2026-10-28 14:55:10.291258919 +0900
++++ src/surrogate.py	2026-10-28 14:55:21.009363096 +0900
+@@ -312,6 +312,22 @@
+                 _original_multi_head_attention_from_config
+             )
+ 
++    def conflict_maps(self, layout_infos):
++        """Stage 1 only: conflict map (N, H, W) of each layout, indexed [x, y]
++        like layout_info cells. Used by the heatmap-guided mutation."""
++        self._load_models()
++        if not layout_infos:
++            return np.zeros((0,) + tuple(self._heatmap_model.input_shape[1:3]))
++        import tensorflow as tf
++        layouts = np.stack([layout_info_to_model_input(li) for li in layout_infos])
++        maps = []
++        for start in range(0, len(layouts), self.batch_size):
++            with tf.device("/CPU:0"):
++                path_heatmap, stay_heatmap = self._heatmap_model(
++                    [layouts[start:start + self.batch_size]], training=False)
++            maps.append(_conflict_map(path_heatmap.numpy(), stay_heatmap.numpy())[..., 0])
++        return np.concatenate(maps)
++
+     def evaluate(self, layout_info, individual_id=None, target_step=None,
+                  save_paths_dir=None, solver_override=None):
+         del individual_id, target_step, save_paths_dir, solver_override
+--- /dev/null	2026-10-20 15:25:49.136534108 +0900
++++ src/guided_mutation.py	2026-10-28 14:57:35.130513507 +0900
+@@ -0,0 +1,151 @@
++"""Heatmap-guided mutation (Step 4, idea B).
++
++The surrogate's Stage 1 predicts where agents move (path) and wait (stay);
++their harmonic mean is the conflict map (surrogate._conflict_map). The GA
++uses it on the child it is about to mutate:
++  B1  pick facilities to move with probability tied to the conflict around
++      them (ring of free cells + IO cells), instead of uniformly;
++  B2  as B1, and among a few collision-free candidate moves take the one
++      whose destination has the least conflict;
++  B2r as B2 but the candidate is taken at random (control for B2: the same
++      collision filter without the heatmap).
++Cells are (x, y) indices of layout_info / the model input.
++"""
++
++import math
++import random
++
++import numpy as np
++
++import src.discrete as discrete
++import src.facility as facility
++
++MODES = ("random", "B1", "B2", "B2r")
++_NEIGHBOURS = ((1, 0), (-1, 0), (0, 1), (0, -1))
++
++
++def facility_cells(f, x, y, rot):
++    """(footprint cells, IO cells) of facility f at grid pose (x, y, rot),
++    computed like discrete.has_collision and mapf_problem.create_layout."""
++    gf = discrete.scale_facility_to_grid(f)
++    t = facility.transform_facility(gf, discrete.GridPose(x, y, rot).to_continuous_pose(gf))
++    cs = discrete.CELL_SIZE
++    footprint = {(i, j)
++                 for i in range(int(t["min_x"] / cs), int(math.ceil(t["max_x"] / cs)))
++                 for j in range(int(t["min_y"] / cs), int(math.ceil(t["max_y"] / cs)))}
++    io = [(int(math.floor(s.x / cs)), int(math.floor(s.y / cs))) for s in t["io_stations"]]
++    return footprint, io
++
++
++def _in_grid(c):
++    return 0 <= c[0] < discrete.GRID_SIZE and 0 <= c[1] < discrete.GRID_SIZE
++
++
++def _ring(footprint, occupied):
++    return {(a + dx, b + dy) for a, b in footprint for dx, dy in _NEIGHBOURS
++            if _in_grid((a + dx, b + dy)) and (a + dx, b + dy) not in occupied}
++
++
++def layout_cells(facilities, genes):
++    """Footprint and IO cells of every facility."""
++    return [facility_cells(f, genes[3 * i], genes[3 * i + 1], genes[3 * i + 2])
++            for i, f in enumerate(facilities)]
++
++
++def congestion_scores(facilities, genes, conflict):
++    """Conflict summed over each facility's surrounding free cells and IO cells."""
++    cells = layout_cells(facilities, genes)
++    occupied = set().union(*(fp for fp, _ in cells))
++    scores = []
++    for fp, io in cells:
++        around = _ring(fp, occupied) | {c for c in io if _in_grid(c)}
++        scores.append(float(sum(conflict[c] for c in around)))
++    return np.array(scores)
++
++
++def selection_probs(scores, pm_pose, eps):
++    """Per-facility mutation probability. The mean stays pm_pose (up to the
++    clip at 1), so B1 moves as many facilities as the random mutation."""
++    n = len(scores)
++    total = scores.sum()
++    share = scores / total if total > 0 else np.full(n, 1.0 / n)
++    w = (1.0 - eps) * share + eps / n
++    return np.minimum(1.0, pm_pose * n * w)
++
++
++def destination_score(fp, io, conflict, unknown):
++    """Mean conflict around a candidate pose. Cells whose traffic the current
++    map does not describe (the facility's old footprint) are left out."""
++    around = [c for c in (_ring(fp, set()) | set(io)) if _in_grid(c) and c not in unknown]
++    return float(np.mean([conflict[c] for c in around])) if around else 0.0
++
++
++def random_pose_change(f, x, y, rot):
++    """One move of the original mutation: new x, y or rotation, inside bounds."""
++    for _ in range(100):
++        mx, my, mrot = x, y, rot
++        choice = random.choice(["x", "y", "rot"])
++        if choice == "x":
++            mx = random.randint(0, discrete.GRID_SIZE - 1)
++        elif choice == "y":
++            my = random.randint(0, discrete.GRID_SIZE - 1)
++        else:
++            mrot = random.randint(0, 3)
++        if discrete.is_bounds_valid(f, mx, my, mrot):
++            return mx, my, mrot
++    return x, y, rot
++
++
++def guided_mutate(genes, facilities, conflict, mode, pm_swap, pm_pose, eps=0.2, n_candidates=4):
++    """Mutate a child under mode B1 / B2 / B2r.
++
++    conflict: (18, 18) conflict map of `genes`, or None when the child is not
++    a valid layout (then facilities are picked uniformly and B2 picks at random).
++    The facility swap is the same as in GeneticAlgorithm.mutate.
++    """
++    mutated = list(genes)
++    n = len(facilities)
++    if random.random() < pm_swap and n >= 2:
++        i1, i2 = random.sample(range(n), 2)
++        g1, g2 = mutated[3 * i1:3 * i1 + 3], mutated[3 * i2:3 * i2 + 3]
++        if discrete.is_bounds_valid(facilities[i1], *g2) and discrete.is_bounds_valid(facilities[i2], *g1):
++            mutated[3 * i1:3 * i1 + 3], mutated[3 * i2:3 * i2 + 3] = g2, g1
++
++    # The swap may have moved facilities, so score the layout being mutated now
++    if conflict is not None:
++        probs = selection_probs(congestion_scores(facilities, mutated, conflict), pm_pose, eps)
++    else:
++        probs = np.full(n, pm_pose)
++
++    cells = layout_cells(facilities, mutated)
++    for i in range(n):
++        if random.random() >= probs[i]:
++            continue
++        f = facilities[i]
++        x, y, rot = mutated[3 * i:3 * i + 3]
++        if mode == "B1":
++            mutated[3 * i:3 * i + 3] = random_pose_change(f, x, y, rot)
++            continue
++        # B2 / B2r: collision-free candidates from the same move distribution
++        others = set().union(*(fp for j, (fp, _) in enumerate(cells) if j != i))
++        old_fp = cells[i][0]
++        candidates = []
++        for _ in range(20 * n_candidates):
++            pose = random_pose_change(f, x, y, rot)
++            if pose == (x, y, rot):
++                continue
++            fp, io = facility_cells(f, *pose)
++            if fp & others or not all(_in_grid(c) for c in fp):
++                continue
++            candidates.append((pose, fp, io))
++            if len(candidates) == n_candidates:
++                break
++        if not candidates:
++            continue
++        if mode == "B2" and conflict is not None:
++            best = min(candidates, key=lambda c: destination_score(c[1], c[2], conflict, old_fp))
++        else:
++            best = random.choice(candidates)
++        mutated[3 * i:3 * i + 3] = best[0]
++        cells[i] = (best[1], best[2])
++    return mutated
+--- /dev/null	2026-10-20 15:25:49.136534108 +0900
++++ bench/run_step4.sh	2026-10-28 15:00:45.460752124 +0900
+@@ -0,0 +1,18 @@
++#!/bin/bash
++# Step 4 / idea B: heatmap-guided mutation. Same GA settings as
++# result_step2/sur30_s* (which serve as B0 = random mutation): surrogate
++# (filtered, 30 agents), pop 100, 500 generations, GA seeds 1-5, no cache.
++# One wave of 5 runs per variant, like the B0 runs, so wall-clock times compare.
++cd "$(dirname "$0")/.."
++P=/home/suzlab/miniconda3/bin/python
++OUT=result_step4
++COMMON="--pop_size 100 --generations 500 --disable_cache --use_surrogate --num_agents 30 --solver PBS --metric throughput"
++mkdir -p $OUT
++for m in B1 B2 B2r; do
++  for s in 1 2 3 4 5; do
++    CUDA_VISIBLE_DEVICES="" $P run_ga.py $COMMON --mutation $m --seed $s --output_dir $OUT/${m}_s$s > $OUT/${m}_s$s.log 2>&1 &
++  done
++  wait
++  echo "$m done $(date +%T)"
++done
++echo "=== step4 GA all done ==="
+--- /dev/null	2026-10-20 15:25:49.136534108 +0900
++++ bench/run_step4b.sh	2026-10-28 17:28:31.415622168 +0900
+@@ -0,0 +1,19 @@
++#!/bin/bash
++# Step 4b: B2 / B2r with the mutation strength matched to B0.
++# B0 rejects children whose random moves collide, so an accepted B0 child has
++# 2.17 facilities moved on average; B2/B2r only propose collision-free moves
++# and move 4.0 at pm_pose 0.3. pm_pose 0.16 gives 2.20 (measured on benchmark
++# G layouts, 2026-10-28). Otherwise the same as bench/run_step4.sh.
++cd "$(dirname "$0")/.."
++P=/home/suzlab/miniconda3/bin/python
++OUT=result_step4
++COMMON="--pop_size 100 --generations 500 --disable_cache --use_surrogate --num_agents 30 --solver PBS --metric throughput --pm_pose 0.16"
++mkdir -p $OUT
++for m in B2 B2r; do
++  for s in 1 2 3 4 5; do
++    CUDA_VISIBLE_DEVICES="" $P run_ga.py $COMMON --mutation $m --seed $s --output_dir $OUT/${m}m_s$s > $OUT/${m}m_s$s.log 2>&1 &
++  done
++  wait
++  echo "${m}m done $(date +%T)"
++done
++echo "=== step4b GA all done ==="
+--- /dev/null	2026-10-20 15:25:49.136534108 +0900
++++ bench/analyze_step4.py	2026-10-28 17:28:34.046624938 +0900
+@@ -0,0 +1,163 @@
++"""Step 4: compare mutation variants (B0 random, B1, B2, B2r) of the surrogate GA.
++
++  layouts  collect the best layout of every run at checkpoint generations into
++           <out_dir>/layouts.csv (+ meta.json), ready for
++           `build_benchmark.py evaluate --out_dir <out_dir>`
++  report   predicted (surrogate) and true (RHCR) throughput per variant and
++           checkpoint, wall-clock time, and convergence plots
++
++Example:
++  python bench/analyze_step4.py layouts --out_dir bench/data/step4
++  python bench/build_benchmark.py evaluate --out_dir bench/data/step4 --agents 10 30 50
++  python bench/analyze_step4.py report --out_dir bench/data/step4
++"""
++
++import argparse
++import csv
++import glob
++import json
++import os
++import re
++
++import numpy as np
++import pandas as pd
++
++PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++
++# variant -> glob of its run directories (B0 are the Step 2 surrogate runs)
++RUNS = {
++    "B0": "result_step2/sur30_s*",
++    "B1": "result_step4/B1_s*",
++    "B2": "result_step4/B2_s*",
++    "B2r": "result_step4/B2r_s*",
++    # Strength matched to B0 (pm_pose 0.16, bench/run_step4b.sh)
++    "B2m": "result_step4/B2m_s*",
++    "B2rm": "result_step4/B2rm_s*",
++}
++CHECKPOINTS = [10, 25, 50, 100, 200, 300, 400, 499]
++
++
++def read_runs():
++    """{(variant, seed): evolution log DataFrame}"""
++    runs = {}
++    for variant, pattern in RUNS.items():
++        for d in sorted(glob.glob(os.path.join(PROJECT_ROOT, pattern))):
++            log = os.path.join(d, "evolution_log.csv")
++            if not os.path.exists(log):
++                continue
++            seed = int(re.search(r"_s(\d+)$", d).group(1))
++            df = pd.read_csv(log)
++            df["pred_throughput"] = -df.best_fitness
++            runs[(variant, seed)] = df
++    return runs
++
++
++def cmd_layouts(args):
++    os.makedirs(args.out_dir, exist_ok=True)
++    with open(os.path.join(PROJECT_ROOT, "bench/data/v1/meta.json")) as f:
++        meta = json.load(f)
++    meta["command"] = "bench/analyze_step4.py layouts"
++    with open(os.path.join(args.out_dir, "meta.json"), "w") as f:
++        json.dump(meta, f, indent=2, ensure_ascii=False)
++    rows = []
++    for (variant, seed), df in read_runs().items():
++        for gen in args.checkpoints:
++            row = df[df.generation == gen]
++            if row.empty:
++                continue
++            rows.append({"layout_id": f"{variant}_s{seed}_g{gen}", "source": variant,
++                         "group_id": f"S4:{variant}", "parent_id": "", "origin": f"{variant}_s{seed}/gen{gen}",
++                         "genes": row.best_genes.iloc[0].strip()})
++    with open(os.path.join(args.out_dir, "layouts.csv"), "w", newline="") as f:
++        w = csv.DictWriter(f, fieldnames=list(rows[0]))
++        w.writeheader()
++        w.writerows(rows)
++    print(f"{len(rows)} layouts -> {args.out_dir}/layouts.csv")
++
++
++def cmd_report(args):
++    runs = read_runs()
++    res = pd.read_csv(os.path.join(args.out_dir, "results.csv"), dtype={"layout_id": str})
++    res = res[res.target_step == 1000].copy()
++    res.loc[res.status != "ok", "throughput"] = 0.0  # a failed run delivers nothing
++    truth = res.groupby(["layout_id", "num_agents"]).throughput.mean().unstack()
++
++    rows = []
++    for (variant, seed), df in runs.items():
++        for gen in args.checkpoints:
++            r = df[df.generation == gen]
++            if r.empty:
++                continue
++            lid = f"{variant}_s{seed}_g{gen}"
++            row = {"variant": variant, "seed": seed, "generation": gen,
++                   "pred30": r.pred_throughput.iloc[0], "time_s": r.time_seconds.iloc[0]}
++            for n in truth.columns:
++                row[f"true{n}"] = truth.at[lid, n] if lid in truth.index else np.nan
++            rows.append(row)
++    table = pd.DataFrame(rows)
++    table.to_csv(os.path.join(args.out_dir, "step4_runs.csv"), index=False)
++
++    agg = table.groupby(["variant", "generation"]).agg(["mean", "std"])
++    agg = agg.drop(columns="seed", level=0)
++    agg.columns = [f"{a}_{b}" for a, b in agg.columns]
++    agg.to_csv(os.path.join(args.out_dir, "step4_summary.csv"))
++    with pd.option_context("display.width", 220, "display.float_format", "{:.3f}".format):
++        print(agg.to_string())
++
++    configs = {}
++    for variant, pattern in RUNS.items():
++        for d in sorted(glob.glob(os.path.join(PROJECT_ROOT, pattern))):
++            path = os.path.join(d, "run_config.json")
++            if os.path.exists(path):
++                with open(path) as f:
++                    c = json.load(f)
++                configs.setdefault(variant, []).append((c.get("elapsed_seconds"), c.get("guide_seconds", 0.0)))
++    print("\nWall-clock per run (s): mean elapsed / mean guided-offspring time")
++    for variant, v in configs.items():
++        v = np.array(v, dtype=float)
++        print(f"  {variant}: {v[:, 0].mean():.0f} / {v[:, 1].mean():.0f}  (n={len(v)})")
++
++    import matplotlib
++    matplotlib.use("Agg")
++    import matplotlib.pyplot as plt
++    fig, axes = plt.subplots(1, 2, figsize=(11, 4))
++    for variant in RUNS:
++        logs = [df for (v, _), df in runs.items() if v == variant]
++        if not logs:
++            continue
++        curves = np.stack([df.pred_throughput.values[:500] for df in logs if len(df) >= 500])
++        gens = np.arange(curves.shape[1])
++        m, s = curves.mean(0), curves.std(0)
++        axes[0].plot(gens, m, label=f"{variant} (n={len(curves)})")
++        axes[0].fill_between(gens, m - s, m + s, alpha=0.15)
++        t = table[table.variant == variant].groupby("generation").true30
++        axes[1].errorbar(t.mean().index, t.mean().values, yerr=t.std().values, marker="o", ms=3,
++                         capsize=2, label=variant)
++    axes[0].set_xlabel("generation")
++    axes[0].set_ylabel("best predicted throughput (surrogate, 30 agents)")
++    axes[1].set_xscale("log")
++    axes[1].set_xlabel("generation")
++    axes[1].set_ylabel("true throughput of that best (RHCR, 30 agents)")
++    for ax in axes:
++        ax.legend(fontsize=8)
++        ax.grid(alpha=0.3)
++    fig.tight_layout()
++    out = os.path.join(args.out_dir, "step4_convergence.png")
++    fig.savefig(out, dpi=130)
++    print(f"\nSaved: {args.out_dir}/step4_runs.csv, step4_summary.csv, step4_convergence.png")
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    sub = parser.add_subparsers(dest="command", required=True)
++    for name, func in (("layouts", cmd_layouts), ("report", cmd_report)):
++        p = sub.add_parser(name)
++        p.add_argument("--out_dir", default=os.path.join(PROJECT_ROOT, "bench/data/step4"))
++        p.add_argument("--checkpoints", type=int, nargs="+", default=CHECKPOINTS)
++        p.set_defaults(func=func)
++    args = parser.parse_args()
++    args.func(args)
++
++
++if __name__ == "__main__":
++    main()
