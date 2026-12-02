@@ -2360,3 +2360,17 @@ nohup bash bench/rebalance_rhcr60.sh &   # 40台が終わったら、60台を26�
 - 管理するもの：`.py`・`.sh`・`.md`・ノートブック・`changelog/`・`train/runs/` の学習履歴（JSON）など。合計 約240ファイル、約4.7 MB。
 - 除外するもの（大容量・再生成できるもの）：`dataset/`（28 GB）、`result/`・`result_*/`（合計 50 GB 超）、`bench/data/`、`model/`、`cache50/`、`fitness_cache.json`、`*.log`、`*.keras`・`*.h5`・`*.npy`・`*.npz`、`scratch/`、`__pycache__/`。
 - これからの変更は git の履歴にも残ります。`changelog/` のメモ（目的・結果・考察）はこれまでどおり続けます。
+
+## 2026-12-02 README.md を今の run_ga.py の引数に合わせる
+
+差分：[diffs/20261202_readme_run_ga_args.diff](diffs/20261202_readme_run_ga_args.diff)　元のファイル：[orig_20261202/README.md](orig_20261202/README.md)
+
+- 目的：README の引数の説明が古くなっていた（既定値の違い、新しい引数の説明なし、ファイルの場所の違い）。
+- 主な修正：
+  - 既定値を今のコードに合わせた：`--facilities`/`--flows` は `facilities_2_3.yaml`/`flows_2_3.yaml`、`--target_step` は 1000、`--output_dir` は `result/out`、`--pop_size` 100、`--generations` 500。
+  - `--metric flow_cost` を追加した。
+  - これまで説明がなかった引数をすべて追加し、目的ごとに分けた（`--solver`、`--num_agents`、`--rhcr_seed`、`--num_workers`、`--resume`、代理モデル、誘導突然変異、一方通行、オンライン更新など）。`run_ga.py` の引数と README の引数が過不足なく一致することをスクリプトで確かめた。
+  - ディレクトリ構成を今の配置（`src/`・`visualize/` など）に直した。出力ファイルの一覧を加えた。
+  - 実行例の Python を `/home/suzlab/miniconda3/bin/python` にした。`manual/README.md` へのリンクを加えた。
+- 互換性：README のみの変更。コードは変えていない。
+- 残っていること：`run_ga.py` の `--solver` のヘルプにある「ASTAR のときは各世代の最良レイアウトを ECBS でも評価し直す」という説明は、今の `src/` にその処理がない。README には書いていない。
